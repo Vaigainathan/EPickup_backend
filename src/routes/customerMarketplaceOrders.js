@@ -8,7 +8,12 @@ const { getFirestore } = require('../services/firebase');
 const { createMarketplaceOrder } = require('../services/marketplace/createCustomerOrder');
 const { listCustomerOrders, getCustomerOrder } = require('../services/marketplace/customerOrderRead');
 const { getCustomerDriverLocation } = require('../services/marketplace/customerDriverLocation');
-const { submitCustomerUtr, submitBalanceUtr, cancelCustomerOrder } = require('../services/marketplace/customerOrderActions');
+const {
+  submitCustomerUtr,
+  submitPaymentClaim,
+  submitBalanceUtr,
+  cancelCustomerOrder
+} = require('../services/marketplace/customerOrderActions');
 const { uploadPaymentEvidence, submitPaymentReport } = require('../services/marketplace/paymentEvidence');
 const { submitCustomerUpi, acknowledgeRefund } = require('../services/marketplace/refunds');
 const { submitOrderRating } = require('../services/marketplace/submitOrderRating');
@@ -56,6 +61,11 @@ const utrLimiter = userRateLimiter({
   windowMs: 60 * 1000,
   max: 10,
   name: 'marketplace-order-utr-minute'
+});
+const paidClaimLimiter = userRateLimiter({
+  windowMs: 60 * 1000,
+  max: 10,
+  name: 'marketplace-order-paid-claim-minute'
 });
 const cancelLimiter = userRateLimiter({
   windowMs: 60 * 1000,
@@ -205,6 +215,25 @@ router.post(
       return res.status(result.status).json(result.body);
     } catch (error) {
       return sendError(res, error, 'Failed to submit UTR');
+    }
+  }
+);
+
+router.post(
+  '/marketplace-orders/:id/paid-claim',
+  authenticateToken,
+  requireRole(['customer']),
+  paidClaimLimiter,
+  async (req, res) => {
+    try {
+      const result = await submitPaymentClaim({
+        customerId: req.user.uid,
+        orderId: req.params.id,
+        idempotencyKey: req.get('Idempotency-Key')
+      });
+      return res.status(result.status).json(result.body);
+    } catch (error) {
+      return sendError(res, error, 'Failed to submit payment claim');
     }
   }
 );

@@ -351,7 +351,11 @@ class ShopOrderService {
         confirmedAt: payment.confirmedAt || null,
         expiredAt: payment.expiredAt || null,
         refundedAt: payment.refundedAt || null,
-        confirmedByShopUid: payment.confirmedByShopUid ?? null
+        confirmedByShopUid: payment.confirmedByShopUid ?? null,
+        claimedAt: toIso(payment.claimedAt),
+        lastClaimAt: toIso(payment.lastClaimAt),
+        claimCount: Number.isFinite(Number(payment.claimCount)) ? Number(payment.claimCount) : null,
+        falseClaims: Number.isFinite(Number(payment.falseClaims)) ? Number(payment.falseClaims) : null
       },
       review: presentShopReview(payment.review),
       cancellation: {
@@ -377,6 +381,21 @@ class ShopOrderService {
         }
         : null,
       stockDeducted: data.stockDeducted === true,
+      shopPayLabel: typeof data.flow === 'string' && data.flow === 'accept_then_pay'
+        ? (() => {
+          const pay = data.payment || {};
+          if (data.orderStatus === 'awaiting_payment' && pay.status === 'customer_claimed') {
+            return 'awaiting_confirm_claimed';
+          }
+          if (data.orderStatus === 'awaiting_payment') {
+            return 'awaiting_customer_pay';
+          }
+          if (data.orderStatus === 'payment_review') {
+            return 'payment_review';
+          }
+          return null;
+        })()
+        : null,
       help: await this.presentOrderHelp(id, data),
       refunds: loaded.map((refund) => presentShopRefund(refund, id, data))
     };

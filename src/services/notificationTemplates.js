@@ -309,6 +309,21 @@ const NOTIFICATION_TEMPLATES = {
       body: 'Order {{displayId}} was cancelled — {{shopName}} did not respond in time',
       data: { type: 'order_no_response', action: 'order' }
     },
+    PAYMENT_CLAIMED: {
+      title: 'Customer says they paid',
+      body: 'Order {{displayId}} — customer tapped I have paid',
+      data: { type: 'payment_claimed', action: 'order' }
+    },
+    PAYMENT_NOT_RECEIVED_BY_SHOP: {
+      title: "Shop hasn't received your payment",
+      body: "The shop can't see your payment yet. If money left your account, don't pay again. Wait a minute and tap 'I have paid' again, or contact support.",
+      data: { type: 'payment_not_received_by_shop', action: 'pay' }
+    },
+    PAY_REMINDER_CUSTOMER: {
+      title: 'Pay for your order',
+      body: 'Order {{displayId}} is waiting for payment. Tap I have paid after paying the shop.',
+      data: { type: 'pay_reminder_customer', action: 'pay' }
+    },
     UTR_SUBMITTED: {
       title: 'UTR entered',
       body: '{{customerName}} paid ₹{{amount}} — UTR ends {{utr}}. Check and confirm',

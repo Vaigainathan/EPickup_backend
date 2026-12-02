@@ -8,6 +8,14 @@ const { createRefund, refundRemainder, readRefundDocs, refundNotifyVariables } =
 const { restoreLines } = require('./stock');
 const { isAcceptThenPayFlow } = require('./orderStateMachine');
 const {
+  MAX_CLAIMS_PER_ORDER,
+  CLAIM_COOLDOWN_MS,
+  isWithinPayDeadline,
+  claimCountOf,
+  lastClaimAtMs
+} = require('./acceptThenPayPayment');
+const { graceMsFrom } = require('./shopPaymentVerification');
+const {
   marketplaceUtrNotifyVariables,
   marketplaceShopDisplayName,
   digitsDisplayId
@@ -244,6 +252,9 @@ async function submitCustomerUtr({ customerId, orderId, idempotencyKey, utr, now
     const events = ['utr_submitted'];
     let openedReview = false;
 
+    if (isAcceptThenPayFlow(data) && data.orderStatus === 'awaiting_payment') {
+      throw httpError(409, 'INVALID_STATE', 'Use paid-claim for this order');
+    }
     if (data.orderStatus === 'awaiting_payment' && payment.status === 'pending') {
       nextPayment.status = 'customer_claimed';
     } else if (data.orderStatus === 'payment_unconfirmed') {
@@ -327,6 +338,87 @@ async function submitCustomerUtr({ customerId, orderId, idempotencyKey, utr, now
     await notifyShop(outcome.shopId, 'PAYMENT_REVIEW_SHOP', variables);
   } else if (!outcome.replay) {
     await notifyShop(outcome.shopId, 'UTR_SUBMITTED', marketplaceUtrNotifyVariables(outcome.data, orderId, utr));
+  }
+  return orderResponse(200, outcome.data, orderId);
+}
+
+async function submitPaymentClaim({ customerId, orderId, idempotencyKey, nowMs }) {
+  requireUuid(idempotencyKey);
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const db = getFirestore();
+  const orderRef = db.collection('marketplaceOrders').doc(orderId);
+
+  const outcome = await db.runTransaction(async (tx) => {
+    const orderSnap = await tx.get(orderRef);
+    const data = ownedOrder(orderSnap, customerId);
+    if (!isAcceptThenPayFlow(data)) {
+      throw httpError(409, 'INVALID_STATE', 'This order cannot accept a payment claim');
+    }
+    if (data.orderStatus !== 'awaiting_payment') {
+      throw httpError(409, 'INVALID_STATE', 'This order cannot accept a payment claim');
+    }
+    const payment = data.payment || {};
+    if (payment.status !== 'pending' && payment.status !== 'customer_claimed') {
+      throw httpError(409, 'INVALID_STATE', 'This order cannot accept a payment claim');
+    }
+
+    const settingsSnap = await tx.get(db.collection('appSettings').doc('marketplace'));
+    const graceMs = graceMsFrom(settingsSnap.exists ? settingsSnap.data() : null);
+    if (!isWithinPayDeadline(data, now, graceMs)) {
+      throw httpError(409, 'PAYMENT_WINDOW_CLOSED', 'The payment window is closed');
+    }
+
+    if (payment.status === 'customer_claimed') {
+      return { replay: true, data, shopId: data.shopId, displayId: digitsDisplayId(data.displayId) };
+    }
+
+    const count = claimCountOf(payment);
+    if (count >= MAX_CLAIMS_PER_ORDER) {
+      throw httpError(409, 'CLAIM_LIMIT', 'Maximum payment claims reached for this order');
+    }
+    const lastMs = lastClaimAtMs(payment);
+    if (Number.isFinite(lastMs) && now - lastMs < CLAIM_COOLDOWN_MS) {
+      throw httpError(409, 'CLAIM_COOLDOWN', 'Please wait before claiming payment again');
+    }
+
+    const at = Timestamp.fromMillis(now);
+    const nextCount = count + 1;
+    tx.update(orderRef, {
+      'payment.status': 'customer_claimed',
+      'payment.claimedAt': at,
+      'payment.lastClaimAt': at,
+      'payment.claimCount': nextCount,
+      updatedAt: at
+    });
+    appendEvent(tx, orderRef, {
+      type: 'payment_claimed',
+      actor: { type: 'customer', id: customerId },
+      data: { claimCount: nextCount }
+    }, data.customerId);
+    return {
+      replay: false,
+      data: {
+        ...data,
+        payment: {
+          ...payment,
+          status: 'customer_claimed',
+          claimedAt: at,
+          lastClaimAt: at,
+          claimCount: nextCount
+        },
+        updatedAt: at
+      },
+      shopId: data.shopId,
+      displayId: digitsDisplayId(data.displayId)
+    };
+  });
+
+  if (!outcome.replay) {
+    const { marketplacePushVariables } = require('./marketplacePush');
+    await notifyShop(outcome.shopId, 'PAYMENT_CLAIMED', {
+      ...marketplacePushVariables(outcome.data, orderId),
+      customerName: outcome.data.customerSnapshot?.name ?? 'Customer'
+    });
   }
   return orderResponse(200, outcome.data, orderId);
 }
@@ -645,6 +737,13 @@ async function cancelCustomerOrder({ customerId, orderId, idempotencyKey, nowMs 
     if (data.orderStatus !== 'awaiting_payment') {
       throw httpError(409, 'CANCEL_NOT_ALLOWED', 'This order cannot be cancelled');
     }
+    if (isAcceptThenPayFlow(data) && payment.status === 'customer_claimed') {
+      throw httpError(
+        409,
+        'CANCEL_NOT_ALLOWED',
+        'You said you paid. Wait for the shop to confirm, or contact support.'
+      );
+    }
 
     const lockRef = db.collection('marketplaceLocks').doc(`${customerId}_${data.shopId}`);
     const userRef = db.collection('users').doc(customerId);
@@ -770,6 +869,7 @@ async function cancelCustomerOrder({ customerId, orderId, idempotencyKey, nowMs 
 
 module.exports = {
   submitCustomerUtr,
+  submitPaymentClaim,
   submitBalanceUtr,
   cancelCustomerOrder,
   isWithinUtrWindow,

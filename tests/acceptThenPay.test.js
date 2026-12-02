@@ -72,7 +72,7 @@ describe('acceptShopOrder acceptance window', () => {
 });
 
 describe('accept-then-pay timeout lanes', () => {
-  const settings = { nudgeMs: 180000, reminderMinutes: [5, 10] };
+  const settings = { nudgeMs: 180000, reminderMinutes: [5, 10], graceMs: 300000 };
 
   test('acceptance past deadline → acceptance_no_response', () => {
     const action = marketplacePaymentTimeoutJob.decideForLane('acceptance', {
@@ -83,13 +83,13 @@ describe('accept-then-pay timeout lanes', () => {
     expect(action).toEqual({ kind: 'acceptance_no_response' });
   });
 
-  test('accept_then_pay flow at window end without UTR → payment_window_expired', () => {
+  test('accept_then_pay past pay deadline without claims → payment_window_expired', () => {
     const action = marketplacePaymentTimeoutJob.decideForLane('awaiting', {
       orderStatus: 'awaiting_payment',
       flow: 'accept_then_pay',
-      payment: { status: 'pending' },
+      payment: { status: 'pending', claimCount: 0 },
       window: { start: { toMillis: () => 0 }, end: { toMillis: () => 1000 } }
-    }, 2000, settings);
+    }, 500000, settings);
     expect(action).toEqual({ kind: 'payment_window_expired' });
   });
 
@@ -102,13 +102,13 @@ describe('accept-then-pay timeout lanes', () => {
     expect(action).toEqual({ kind: 'timeout_unconfirmed' });
   });
 
-  test('accept_then_pay with customer UTR past window leaves TODO hook (no action)', () => {
+  test('accept_then_pay past window end but before grace keeps awaiting until grace ends', () => {
     const action = marketplacePaymentTimeoutJob.decideForLane('awaiting', {
       orderStatus: 'awaiting_payment',
       flow: 'accept_then_pay',
-      payment: { status: 'customer_claimed', customerUtr: '123456789012' },
+      payment: { status: 'pending', claimCount: 0 },
       window: { start: { toMillis: () => 0 }, end: { toMillis: () => 1000 } }
-    }, 2000, settings);
+    }, 1500, { nudgeMs: 180000, reminderMinutes: [5, 10], graceMs: 300000 });
     expect(action).toBeNull();
   });
 });

@@ -9,6 +9,15 @@ const { createRefund, readRefundDocs } = require('./marketplace/refunds');
 const { isShortBalanceExpired } = require('./marketplace/shopPaymentVerification');
 const { restoreLines } = require('./marketplace/stock');
 const { isAcceptThenPayFlow } = require('./marketplace/orderStateMachine');
+const {
+  payDeadlineMs,
+  claimCountOf,
+  resolveClaimOutcomeAtDeadline,
+  CUSTOMER_PAY_REMINDER_MINUTES,
+  SHOP_CLAIM_REMINDER_MINUTES,
+  millisOf: acceptMillisOf
+} = require('./marketplace/acceptThenPayPayment');
+const { graceMsFrom } = require('./marketplace/shopPaymentVerification');
 const { marketplacePushVariables, digitsDisplayId } = require('./marketplace/marketplacePush');
 
 const SETTINGS_DOC = ['appSettings', 'marketplace'];
@@ -198,7 +207,8 @@ class MarketplacePaymentTimeoutJob {
       paidCheckMs: hoursOf(data, 'PAID_CHECK_ESCALATE_HOURS', MARKETPLACE_DEFAULTS.PAID_CHECK_ESCALATE_HOURS) * 60 * 60 * 1000,
       unconfirmedCloseMs: hoursOf(data, 'UNCONFIRMED_AUTO_CLOSE_HOURS', MARKETPLACE_DEFAULTS.UNCONFIRMED_AUTO_CLOSE_HOURS) * 60 * 60 * 1000,
       reviewEscalateHours: hoursOf(data, 'REVIEW_ESCALATE_HOURS', MARKETPLACE_DEFAULTS.REVIEW_ESCALATE_HOURS),
-      reviewEscalateMs: hoursOf(data, 'REVIEW_ESCALATE_HOURS', MARKETPLACE_DEFAULTS.REVIEW_ESCALATE_HOURS) * 60 * 60 * 1000
+      reviewEscalateMs: hoursOf(data, 'REVIEW_ESCALATE_HOURS', MARKETPLACE_DEFAULTS.REVIEW_ESCALATE_HOURS) * 60 * 60 * 1000,
+      graceMs: minutesOf(data, 'PAYMENT_GRACE_MINUTES', MARKETPLACE_DEFAULTS.PAYMENT_GRACE_MINUTES) * 60 * 1000
     };
   }
 
@@ -303,14 +313,28 @@ class MarketplacePaymentTimeoutJob {
         }, data.customerId);
         notifies = [{ audience: 'shop', id: shopId, template: 'PAYMENT_REMINDER', variables }];
         bumpOrderSignal(tx, orderRef, data.customerId, signalTypeForActionKind(action.kind));
+      } else if (action.kind === 'customer_pay_reminder') {
+        tx.update(orderRef, {
+          [`payment.remindersSent.${action.flag}`]: at,
+          updatedAt: at
+        });
+        appendEvent(tx, orderRef, {
+          type: 'reminder_sent',
+          actor: JOB_ACTOR,
+          data: { minute: action.minute, audience: 'customer' }
+        }, data.customerId);
+        const variables = pushVariables(data, orderRef.id);
+        notifies = [{ audience: 'customer', id: customerId, template: 'PAY_REMINDER_CUSTOMER', variables }];
+        bumpOrderSignal(tx, orderRef, data.customerId, signalTypeForActionKind(action.kind));
       } else if (action.kind === 'timeout_review') {
+        const reviewTrigger = action.reviewTrigger || 'utr_timeout';
         tx.update(orderRef, {
           orderStatus: 'payment_review',
           'payment.status': 'under_review',
           'payment.review': {
             status: 'open',
             openedAt: at,
-            trigger: 'utr_timeout',
+            trigger: reviewTrigger,
             shopResponse: null,
             outcome: null
           },
@@ -327,7 +351,7 @@ class MarketplacePaymentTimeoutJob {
         appendEvent(tx, orderRef, {
           type: 'review_opened',
           actor: JOB_ACTOR,
-          data: { trigger: 'utr_timeout' }
+          data: { trigger: reviewTrigger }
         }, data.customerId);
         notifies = [
           { audience: 'customer', id: customerId, template: 'PAYMENT_UNDER_REVIEW', variables },
@@ -605,6 +629,52 @@ function windowStillOpen(data, nowMs) {
   return Number.isFinite(endMs) && nowMs < endMs;
 }
 
+function decideAcceptThenPayAwaiting(data, nowMs, settings) {
+  const payment = data.payment || {};
+  const deadlineMs = payDeadlineMs(data, settings.graceMs);
+  if (Number.isFinite(deadlineMs) && nowMs > deadlineMs) {
+    const outcome = resolveClaimOutcomeAtDeadline(data);
+    if (outcome === 'payment_review') {
+      return { kind: 'timeout_review', reviewTrigger: 'claim_timeout' };
+    }
+    return { kind: 'payment_window_expired' };
+  }
+
+  const startMs = millisOf(data.window && data.window.start);
+  if (!Number.isFinite(startMs)) {
+    return null;
+  }
+  if (nowMs <= deadlineMs) {
+    const sent = payment.remindersSent && typeof payment.remindersSent === 'object' ? payment.remindersSent : {};
+    for (let index = 0; index < CUSTOMER_PAY_REMINDER_MINUTES.length; index += 1) {
+      const minute = CUSTOMER_PAY_REMINDER_MINUTES[index];
+      const flag = minute === 5 ? 'payMin5' : 'payMin10';
+      if (sent[flag]) {
+        continue;
+      }
+      if (nowMs >= startMs + (minute * 60 * 1000)) {
+        return { kind: 'customer_pay_reminder', minute, flag };
+      }
+    }
+    if (payment.status === 'customer_claimed') {
+      const claimedMs = acceptMillisOf(payment.claimedAt);
+      if (Number.isFinite(claimedMs)) {
+        for (let i = 0; i < SHOP_CLAIM_REMINDER_MINUTES.length; i += 1) {
+          const minute = SHOP_CLAIM_REMINDER_MINUTES[i];
+          const flag = minute === 3 ? 'claimMin3' : 'claimMin6';
+          if (sent[flag]) {
+            continue;
+          }
+          if (nowMs >= claimedMs + (minute * 60 * 1000)) {
+            return { kind: 'reminder', minute, flag };
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function decideAwaiting(data, nowMs, settings) {
   if (data.orderStatus !== 'awaiting_payment') {
     return null;
@@ -616,15 +686,11 @@ function decideAwaiting(data, nowMs, settings) {
   if (!AWAITING_PAYMENT_STATUSES.has(payment.status)) {
     return null;
   }
+  if (isAcceptThenPayFlow(data)) {
+    return decideAcceptThenPayAwaiting(data, nowMs, settings);
+  }
   const endMs = millisOf(data.window && data.window.end);
   if (Number.isFinite(endMs) && nowMs >= endMs) {
-    if (isAcceptThenPayFlow(data)) {
-      if (hasCustomerUtr(payment)) {
-        // TODO accept-then-pay slice 2: claimed orders past payment window
-        return null;
-      }
-      return { kind: 'payment_window_expired' };
-    }
     if (hasCustomerUtr(payment)) {
       return { kind: 'timeout_review' };
     }
@@ -723,6 +789,8 @@ function signalTypeForActionKind(kind) {
       return 'cancelled';
     case 'payment_window_expired':
       return 'cancelled';
+    case 'customer_pay_reminder':
+      return 'reminder_sent';
     default:
       return 'timed_out';
   }

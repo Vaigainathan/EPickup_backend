@@ -1552,4 +1552,214 @@ describe('shop payment verification', () => {
     expect(JSON.stringify(customer.data)).not.toContain('40');
     expect(JSON.stringify(cancelled.data)).not.toContain('customer asked');
   });
+
+  const ACCEPT_PAY_ON = { newStatuses: true, utrBlocksReject: true, acceptThenPay: true };
+
+  function seedAcceptThenPayAwaiting(id, paymentPatch = {}) {
+    seedOrder(id, {
+      flow: 'accept_then_pay',
+      payment: {
+        status: 'customer_claimed',
+        amount: 1540,
+        claimCount: 1,
+        ...paymentPatch
+      }
+    });
+    mockDocs.set('appSettings/marketplace', { PAYMENT_GRACE_MINUTES: 5 });
+  }
+
+  describe('accept_then_pay payment (no UTR)', () => {
+    test('shop confirm with received:true prepares without utrRegistry', async () => {
+      mockGetEnforcement.mockResolvedValue(ACCEPT_PAY_ON);
+      seedAcceptThenPayAwaiting('order-atp');
+      mockDocs.set('marketplaceLocks/cust-1_shop-1', { orderId: 'order-atp' });
+      const response = await post('order-atp/confirm-payment', { received: true });
+      expect(response.status).toBe(200);
+      expect(response.body.data.order.orderStatus).toBe('preparing');
+      expect(response.body.data.order.payment.status).toBe('confirmed');
+      expect(mockDocs.get('marketplaceOrders/order-atp').payment.customerUtr).toBeUndefined();
+      expect([...mockDocs.keys()].some((path) => path.startsWith('utrRegistry/'))).toBe(false);
+      expect(eventsFor('order-atp').some((event) => event.type === 'shop_confirm')).toBe(true);
+    });
+
+    test('confirm without received:true is refused for accept_then_pay', async () => {
+      mockGetEnforcement.mockResolvedValue(ACCEPT_PAY_ON);
+      seedAcceptThenPayAwaiting('order-atp-bad');
+      const response = await post('order-atp-bad/confirm-payment', { fullUtr: UTR });
+      expect(response.status).toBe(400);
+      expect(response.body.error.code).toBe('VALIDATION');
+    });
+
+    test('support resolve found without customer UTR', async () => {
+      mockGetEnforcement.mockResolvedValue(ACCEPT_PAY_ON);
+      seedOrder('order-review-atp', {
+        flow: 'accept_then_pay',
+        orderStatus: 'payment_review',
+        payment: {
+          status: 'under_review',
+          amount: 1540,
+          claimCount: 1,
+          review: {
+            status: 'open',
+            openedAt: stamp(Date.now()),
+            trigger: 'claim_timeout',
+            shopResponse: null,
+            outcome: null
+          }
+        }
+      });
+      mockDocs.set('marketplaceLocks/cust-1_shop-1', { orderId: 'order-review-atp' });
+      const resolved = await resolvePaymentReview({
+        orderId: 'order-review-atp',
+        outcome: 'found',
+        reason: 'bank confirmed',
+        operator: 'ops-1'
+      });
+      expect(resolved.wrote).toBe(true);
+      const stored = mockDocs.get('marketplaceOrders/order-review-atp');
+      expect(stored.orderStatus).toBe('preparing');
+      expect(stored.payment.status).toBe('confirmed');
+      expect(stored.payment.customerUtr).toBeUndefined();
+      expect(eventsFor('order-review-atp').some((event) => event.type === 'review_resolved')).toBe(true);
+    });
+
+    test('payment-not-found before pay deadline resets claim and increments falseClaims', async () => {
+      mockGetEnforcement.mockResolvedValue(ACCEPT_PAY_ON);
+      const futureEnd = stamp(Date.now() + (10 * MINUTE));
+      seedOrder('order-nf', {
+        flow: 'accept_then_pay',
+        window: {
+          start: stamp(Date.now() - (20 * MINUTE)),
+          end: futureEnd
+        },
+        payment: {
+          status: 'customer_claimed',
+          amount: 1540,
+          claimCount: 1,
+          claimedAt: stamp(Date.now()),
+          falseClaims: 0
+        }
+      });
+      mockDocs.set('appSettings/marketplace', { PAYMENT_GRACE_MINUTES: 5 });
+      const response = await post('order-nf/payment-not-found', {});
+      expect(response.status).toBe(200);
+      const stored = mockDocs.get('marketplaceOrders/order-nf');
+      expect(stored.orderStatus).toBe('awaiting_payment');
+      expect(stored.payment.status).toBe('pending');
+      expect(stored.payment.claimedAt).toBeNull();
+      expect(stored.payment.claimCount).toBe(1);
+      expect(stored.payment.falseClaims).toBe(1);
+      expect(mockDocs.get('users/cust-1').customer.marketplace.stats.falseClaims).toBe(1);
+      expect(mockSendTemplate).toHaveBeenCalledWith(
+        'cust-1',
+        'MARKETPLACE',
+        'PAYMENT_NOT_RECEIVED_BY_SHOP',
+        expect.any(Object)
+      );
+    });
+
+    test('payment-not-found on third claim opens payment_review', async () => {
+      mockGetEnforcement.mockResolvedValue(ACCEPT_PAY_ON);
+      seedOrder('order-limit', {
+        flow: 'accept_then_pay',
+        payment: {
+          status: 'customer_claimed',
+          amount: 1540,
+          claimCount: 3,
+          falseClaims: 2
+        }
+      });
+      mockDocs.set('appSettings/marketplace', { PAYMENT_GRACE_MINUTES: 5 });
+      const response = await post('order-limit/payment-not-found', {});
+      expect(response.status).toBe(200);
+      expect(mockDocs.get('marketplaceOrders/order-limit').orderStatus).toBe('payment_review');
+    });
+
+    test('payment-not-found with pending status is a no-op (no push)', async () => {
+      mockGetEnforcement.mockResolvedValue(ACCEPT_PAY_ON);
+      seedOrder('order-pending-nf', {
+        flow: 'accept_then_pay',
+        payment: {
+          status: 'pending',
+          amount: 1540,
+          claimCount: 0,
+          falseClaims: 0
+        }
+      });
+      mockDocs.set('appSettings/marketplace', { PAYMENT_GRACE_MINUTES: 5 });
+      mockSendTemplate.mockClear();
+      const response = await post('order-pending-nf/payment-not-found', {});
+      expect(response.status).toBe(200);
+      const stored = mockDocs.get('marketplaceOrders/order-pending-nf');
+      expect(stored.payment.status).toBe('pending');
+      expect(stored.payment.falseClaims || 0).toBe(0);
+      expect(mockSendTemplate).not.toHaveBeenCalled();
+    });
+
+    test('accept_then_pay support not_found restores stock when stockDeducted', async () => {
+      mockGetEnforcement.mockResolvedValue(ACCEPT_PAY_ON);
+      mockDocs.set('products/rice', { stock: 1, shopId: 'shop-1' });
+      seedOrder('order-atp-nf', {
+        flow: 'accept_then_pay',
+        stockDeducted: true,
+        orderStatus: 'payment_review',
+        expectedAmount: 10,
+        items: [{ id: 'line0', productId: 'rice', name: 'Rice', qty: 1, price: 10, stockDeducted: 1 }],
+        payment: {
+          status: 'under_review',
+          amount: 10,
+          claimCount: 1,
+          review: {
+            status: 'open',
+            openedAt: stamp(Date.now()),
+            trigger: 'claim_timeout',
+            shopResponse: null,
+            outcome: null
+          }
+        }
+      });
+      const resolved = await resolvePaymentReview({
+        orderId: 'order-atp-nf',
+        outcome: 'not_found',
+        reason: 'no credit',
+        operator: 'ops-1'
+      });
+      expect(resolved.wrote).toBe(true);
+      expect(mockDocs.get('products/rice').stock).toBe(2);
+      expect(eventsFor('order-atp-nf').some((event) => event.type === 'stock_restored')).toBe(true);
+    });
+
+    test('accept_then_pay support refund restores stock when stockDeducted', async () => {
+      mockGetEnforcement.mockResolvedValue(ACCEPT_PAY_ON);
+      mockDocs.set('products/rice', { stock: 0, shopId: 'shop-1' });
+      seedOrder('order-atp-ref', {
+        flow: 'accept_then_pay',
+        stockDeducted: true,
+        orderStatus: 'payment_review',
+        expectedAmount: 40,
+        items: [{ id: 'line0', productId: 'rice', name: 'Rice', qty: 1, price: 40, stockDeducted: 1 }],
+        payment: {
+          status: 'under_review',
+          amount: 40,
+          claimCount: 1,
+          review: {
+            status: 'open',
+            openedAt: stamp(Date.now()),
+            trigger: 'shop_not_found',
+            shopResponse: { result: 'short', receivedAmount: 40, at: stamp(Date.now()) },
+            outcome: null
+          }
+        }
+      });
+      const resolved = await resolvePaymentReview({
+        orderId: 'order-atp-ref',
+        outcome: 'refund',
+        reason: 'return short',
+        operator: 'ops-1'
+      });
+      expect(resolved.wrote).toBe(true);
+      expect(mockDocs.get('products/rice').stock).toBe(1);
+      expect(refundDocs('order-atp-ref')).toHaveLength(1);
+    });
+  });
 });

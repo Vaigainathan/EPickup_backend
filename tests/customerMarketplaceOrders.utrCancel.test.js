@@ -481,6 +481,69 @@ describe('customer cancel', () => {
     expect(mockDocs.has('marketplaceLocks/customer-test_shop-1')).toBe(false);
   });
 
+  function cancelDirect(id) {
+    return cancelCustomerOrder({
+      customerId: 'customer-test',
+      orderId: id,
+      idempotencyKey: KEY
+    });
+  }
+
+  describe('accept_then_pay cancel while awaiting_payment', () => {
+    test('customer_claimed is CANCEL_NOT_ALLOWED', async () => {
+      seedOrder('order-atp-claimed', {
+        flow: 'accept_then_pay',
+        payment: { status: 'customer_claimed', amount: 1540, claimCount: 1 }
+      });
+      seedLock('order-atp-claimed');
+      await expect(cancelDirect('order-atp-claimed')).rejects.toMatchObject({
+        status: 409,
+        code: 'CANCEL_NOT_ALLOWED',
+        message: 'You said you paid. Wait for the shop to confirm, or contact support.'
+      });
+      expect(mockDocs.get('marketplaceOrders/order-atp-claimed').orderStatus).toBe('awaiting_payment');
+    });
+
+    test('pending cancels and restores stock when stockDeducted', async () => {
+      mockDocs.set('products/rice', { stock: 1, shopId: 'shop-1' });
+      seedOrder('order-atp-pending', {
+        flow: 'accept_then_pay',
+        stockDeducted: true,
+        items: [{ id: 'line0', productId: 'rice', qty: 1, price: 10, stockDeducted: 1 }],
+        payment: { status: 'pending', amount: 1540, claimCount: 0 }
+      });
+      seedLock('order-atp-pending');
+      seedUser(1);
+      const response = await cancelDirect('order-atp-pending');
+      expect(response.status).toBe(200);
+      expect(response.body.data.order.orderStatus).toBe('cancelled');
+      expect(response.body.data.order.cancellation.reason).toBe('customer_unpaid_cancel');
+      expect(mockDocs.get('products/rice').stock).toBe(2);
+    });
+
+    test('after shop not-found reset (pending, claimCount kept) cancel is allowed', async () => {
+      mockDocs.set('products/rice', { stock: 1, shopId: 'shop-1' });
+      seedOrder('order-atp-reset', {
+        flow: 'accept_then_pay',
+        stockDeducted: true,
+        items: [{ id: 'line0', productId: 'rice', qty: 1, price: 10, stockDeducted: 1 }],
+        payment: {
+          status: 'pending',
+          amount: 1540,
+          claimCount: 1,
+          falseClaims: 1,
+          claimedAt: null
+        }
+      });
+      seedLock('order-atp-reset');
+      seedUser(1);
+      const response = await cancelDirect('order-atp-reset');
+      expect(response.status).toBe(200);
+      expect(mockDocs.get('marketplaceOrders/order-atp-reset').orderStatus).toBe('cancelled');
+      expect(mockDocs.get('products/rice').stock).toBe(2);
+    });
+  });
+
   test('cancel with a UTR sets paidCheck pending and does not create a refund', async () => {
     seedOrder('order-c2', {
       shopId: 'shop-2',

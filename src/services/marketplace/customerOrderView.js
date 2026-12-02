@@ -1,5 +1,6 @@
 // Customers read marketplace orders through the API. The signal document is the only client-readable change notice.
 const { presentCustomerRefund } = require('./refunds');
+const { isAcceptThenPayFlow } = require('./orderStateMachine');
 const { presentDeliveryAddress } = require('./presentDeliveryAddress');
 const { presentMarketplaceDriverInfo } = require('./presentMarketplaceDriverInfo');
 
@@ -17,10 +18,22 @@ const PAYMENT_FIELDS = [
   'initiatedAt',
   'confirmedAt',
   'expiredAt',
-  'refundedAt'
+  'refundedAt',
+  'claimedAt',
+  'lastClaimAt',
+  'claimCount',
+  'falseClaims'
 ];
 
-const PAYMENT_TIME_FIELDS = ['initiatedAt', 'confirmedAt', 'expiredAt', 'refundedAt', 'utrSubmittedAt'];
+const PAYMENT_TIME_FIELDS = [
+  'initiatedAt',
+  'confirmedAt',
+  'expiredAt',
+  'refundedAt',
+  'utrSubmittedAt',
+  'claimedAt',
+  'lastClaimAt'
+];
 
 function toIso(value) {
   if (value == null) {
@@ -191,6 +204,24 @@ function presentShopSnapshot(snapshot) {
   };
 }
 
+function acceptPayCustomerLabel(source) {
+  if (!isAcceptThenPayFlow(source)) {
+    return null;
+  }
+  const status = source.orderStatus;
+  const payment = source.payment && typeof source.payment === 'object' ? source.payment : {};
+  if (status === 'awaiting_payment') {
+    if (payment.status === 'customer_claimed') {
+      return 'payment_claimed';
+    }
+    return 'pay_now';
+  }
+  if (status === 'payment_review') {
+    return 'payment_review';
+  }
+  return null;
+}
+
 function presentAcceptance(acceptance) {
   if (!acceptance || typeof acceptance !== 'object') {
     return null;
@@ -253,6 +284,7 @@ function presentCustomerOrder(order) {
     flow: typeof source.flow === 'string' ? source.flow : null,
     acceptance: presentAcceptance(source.acceptance),
     stockDeducted: source.stockDeducted === true,
+    customerPayLabel: acceptPayCustomerLabel(source),
     displayId: source.displayId ?? null,
     handedOverAt: toIso(source.handedOverAt),
     linkedBookingId: source.linkedBookingId ?? null,

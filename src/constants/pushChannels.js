@@ -8,7 +8,14 @@ const DRIVER_OFFER_TEMPLATES = new Set([
 
 const SHOP_RING_TEMPLATE = 'INCOMING_PAYMENT';
 
-const SHOP_ORDER_RING_TEMPLATES = new Set(['INCOMING_PAYMENT', 'NEW_ORDER', 'UTR_SUBMITTED']);
+const SHOP_ORDER_RING_TEMPLATES = new Set([
+  'INCOMING_PAYMENT',
+  'NEW_ORDER',
+  'UTR_SUBMITTED',
+  'PAYMENT_CLAIMED'
+]);
+
+const CUSTOMER_PAY_REMINDER_TEMPLATES = new Set(['PAY_REMINDER_CUSTOMER']);
 
 const SHOP_PAYMENT_TEMPLATES = new Set([
   'PAYMENT_REVIEW_SHOP',
@@ -74,6 +81,14 @@ function resolvePushDeliveryOptions({
   }
 
   if (userType === 'customer') {
+    if (CUSTOMER_PAY_REMINDER_TEMPLATES.has(key)) {
+      return {
+        ...base,
+        channelId: 'customer_pay_reminders',
+        sound: 'customer_pay_reminder.wav',
+        priority: 'high'
+      };
+    }
     return {
       ...base,
       channelId: 'customer_updates'
@@ -91,5 +106,6 @@ module.exports = {
   SHOP_RING_TEMPLATE,
   SHOP_ORDER_RING_TEMPLATES,
   SHOP_PAYMENT_TEMPLATES,
+  CUSTOMER_PAY_REMINDER_TEMPLATES,
   resolvePushDeliveryOptions
 };

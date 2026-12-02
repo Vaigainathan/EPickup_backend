@@ -6,7 +6,14 @@ const { isValidUtr } = marketplaceMoney;
 const { appendEvent } = require('./orderEvents');
 const { deductStock } = require('./stock');
 const { createRefund, refundRemainder, readRefundDocs, refundNotifyVariables } = require('./refunds');
-const { getMarketplaceEnforcement } = require('./orderStateMachine');
+const { getMarketplaceEnforcement, isAcceptThenPayFlow } = require('./orderStateMachine');
+const { restoreLines } = require('./stock');
+const {
+  claimCountOf,
+  isPastPayDeadline,
+  MAX_CLAIMS_PER_ORDER,
+  resolveClaimOutcomeAtDeadline
+} = require('./acceptThenPayPayment');
 const POST_CONFIRM_ORDER = new Set(['preparing', 'ready', 'handed_over', 'completed']);
 const BLOCKED_CANCEL = new Set(['handed_over', 'completed', 'delivery_failed']);
 
@@ -555,6 +562,160 @@ function rememberUtrCorrection(tx, userSnap, userRef, corrected) {
   tx.update(userRef, { 'customer.marketplace.stats.utrCorrections': corrections + 1 });
 }
 
+function assertAcceptThenPayConfirmBody(body) {
+  if (!body || body.received !== true) {
+    throw httpError(400, 'VALIDATION', 'received: true is required');
+  }
+  const payload = body && typeof body === 'object' ? body : {};
+  if (payload.fullUtr || payload.utrLast4 || payload.utr || payload.customerUtr) {
+    throw httpError(400, 'VALIDATION', 'UTR is not used for this payment flow');
+  }
+}
+
+async function confirmAcceptThenPayReceived(tx, context) {
+  const {
+    db, orderRef, shopId, orderId, data, now, release, fromReview, resolvedBy
+  } = context;
+  const at = Timestamp.fromMillis(now);
+  const stock = await deductOnPreparing(tx, db, {
+    orderRef,
+    data,
+    actor: { type: 'shop', id: shopId }
+  });
+  const patch = {
+    orderStatus: 'preparing',
+    ...stockOrderFields(stock),
+    'payment.status': 'confirmed',
+    'payment.confirmedAt': at,
+    'payment.confirmedByShopUid': shopId,
+    ...expectedReceivedFields(data),
+    updatedAt: at
+  };
+  if (fromReview) {
+    patch['payment.review.status'] = 'resolved';
+    patch['payment.review.shopResponse'] = { result: 'received', at };
+    patch['payment.review.outcome'] = {
+      result: 'found',
+      reason: null,
+      decidedBy: resolvedBy || shopId,
+      decidedAt: FieldValue.serverTimestamp()
+    };
+  }
+  tx.update(orderRef, patch);
+  writeUnpaidRelease(tx, release, orderId, data.orderStatus === 'awaiting_payment');
+  appendEvent(tx, orderRef, {
+    type: 'shop_confirm',
+    actor: { type: 'shop', id: shopId },
+    data: { flow: 'accept_then_pay' }
+  }, data.customerId);
+  if (fromReview) {
+    appendEvent(tx, orderRef, {
+      type: 'review_resolved',
+      actor: { type: 'shop', id: shopId },
+      data: { result: 'found' }
+    }, data.customerId);
+  }
+  const variables = displayVariables(data, orderId);
+  const notifies = [{ type: 'PAYMENT_CONFIRMED', variables }];
+  const shopNotifies = fromReview ? [{ type: 'REVIEW_RESOLVED', variables }] : [];
+  return {
+    alreadyProcessed: false,
+    customerId: data.customerId || null,
+    notifies,
+    shopNotifies
+  };
+}
+
+async function openAcceptClaimPaymentReview(tx, db, {
+  orderRef,
+  orderId,
+  data,
+  shopId,
+  customerId,
+  trigger,
+  actor,
+  release
+}) {
+  const shopRef = shopId ? db.collection('shops').doc(shopId) : null;
+  const shopSnap = shopRef ? await tx.get(shopRef) : null;
+  const at = FieldValue.serverTimestamp();
+  tx.update(orderRef, {
+    orderStatus: 'payment_review',
+    'payment.status': 'under_review',
+    'payment.review': {
+      status: 'open',
+      openedAt: at,
+      trigger,
+      shopResponse: null,
+      outcome: null
+    },
+    updatedAt: at
+  });
+  writeUnpaidRelease(tx, release, orderId, data.orderStatus === 'awaiting_payment');
+  if (shopSnap && shopSnap.exists) {
+    const opened = nestedNumber(shopSnap.data(), ['marketplaceStats', 'reviewsOpened']);
+    tx.update(shopRef, { 'marketplaceStats.reviewsOpened': opened + 1 });
+  }
+  appendEvent(tx, orderRef, {
+    type: 'review_opened',
+    actor,
+    data: { trigger }
+  }, customerId);
+  const variables = displayVariables(data, orderId);
+  return {
+    customerId,
+    shopId,
+    notifies: [{ type: 'PAYMENT_UNDER_REVIEW', variables }],
+    shopNotifies: [{ type: 'PAYMENT_REVIEW_SHOP', variables }]
+  };
+}
+
+async function cancelAcceptPaymentWindowExpired(tx, db, {
+  orderRef,
+  orderId,
+  data,
+  customerId,
+  release,
+  actor
+}) {
+  let nextItems = data.items;
+  if (data.stockDeducted === true) {
+    const restored = await restoreLines(tx, db, {
+      orderRef,
+      items: data.items,
+      actor,
+      customerId
+    });
+    nextItems = restored.items;
+  }
+  const at = FieldValue.serverTimestamp();
+  const patch = {
+    orderStatus: 'cancelled',
+    closedReason: 'payment_window_expired',
+    'cancellation.reason': 'payment_window_expired',
+    'cancellation.cancelledAt': at,
+    'cancellation.cancelledBy': actor.id,
+    'payment.status': 'cancelled',
+    updatedAt: at
+  };
+  if (nextItems !== data.items) {
+    patch.items = nextItems;
+  }
+  tx.update(orderRef, patch);
+  writeUnpaidRelease(tx, release, orderId, true);
+  appendEvent(tx, orderRef, {
+    type: 'cancelled',
+    actor,
+    reason: 'payment_window_expired',
+    data: { reason: 'payment_window_expired' }
+  }, customerId);
+  const variables = displayVariables(data, orderId);
+  return {
+    customerId,
+    notifies: [{ type: 'PAYMENT_NOT_CONFIRMED', variables }]
+  };
+}
+
 async function confirmOpenReview(tx, context) {
   const { db, orderRef, shopId, orderId, data, payment, body, now } = context;
   const review = reviewOf(payment);
@@ -747,6 +908,16 @@ async function confirmShopPayment({ shopId, orderId, body, nowMs }) {
       return { alreadyProcessed: true, customerId: data.customerId || null, notifies: [] };
     }
     if (data.orderStatus === 'payment_review') {
+      if (isAcceptThenPayFlow(data)) {
+        assertAcceptThenPayConfirmBody(body);
+        const release = await readUnpaidRelease(tx, db, {
+          customerId: data.customerId,
+          shopId: data.shopId
+        });
+        return confirmAcceptThenPayReceived(tx, {
+          db, orderRef, shopId, orderId, data, now, release, fromReview: true
+        });
+      }
       return confirmOpenReview(tx, {
         db, orderRef, shopId, orderId, data, payment, body, now
       });
@@ -784,6 +955,17 @@ async function confirmShopPayment({ shopId, orderId, body, nowMs }) {
       || data.orderStatus === 'payment_unconfirmed';
     if (!allowed) {
       throw httpError(409, 'INVALID_STATE', 'Order cannot be confirmed in its current state');
+    }
+
+    if (isAcceptThenPayFlow(data) && data.orderStatus === 'awaiting_payment') {
+      assertAcceptThenPayConfirmBody(body);
+      const release = await readUnpaidRelease(tx, db, {
+        customerId: data.customerId,
+        shopId: data.shopId
+      });
+      return confirmAcceptThenPayReceived(tx, {
+        db, orderRef, shopId, orderId, data, now, release, fromReview: false
+      });
     }
 
     const matched = matchOfficialUtr(payment, body);
@@ -907,6 +1089,106 @@ async function reportPaymentNotFound({ shopId, orderId, nowMs }) {
       }, data.customerId);
       return { alreadyProcessed: false, customerId: data.customerId || null, notifies: [], shopNotifies: [] };
     }
+    if (isAcceptThenPayFlow(data) && data.orderStatus === 'awaiting_payment') {
+      const settingsSnap = await tx.get(db.collection('appSettings').doc('marketplace'));
+      const graceMs = graceMsFrom(settingsSnap.exists ? settingsSnap.data() : null);
+      const release = await readUnpaidRelease(tx, db, {
+        customerId: data.customerId,
+        shopId: data.shopId
+      });
+      const userRef = data.customerId ? db.collection('users').doc(data.customerId) : null;
+      const userSnap = userRef ? await tx.get(userRef) : null;
+      const actor = { type: 'shop', id: shopId };
+      const claims = claimCountOf(payment);
+
+      if (isPastPayDeadline(data, now, graceMs)) {
+        const outcome = resolveClaimOutcomeAtDeadline(data);
+        if (outcome === 'payment_review') {
+          const opened = await openAcceptClaimPaymentReview(tx, db, {
+            orderRef,
+            orderId,
+            data,
+            shopId,
+            customerId: data.customerId,
+            trigger: 'shop_not_found_expired',
+            actor,
+            release
+          });
+          return {
+            alreadyProcessed: false,
+            customerId: opened.customerId,
+            notifies: opened.notifies,
+            shopNotifies: opened.shopNotifies
+          };
+        }
+        const cancelled = await cancelAcceptPaymentWindowExpired(tx, db, {
+          orderRef,
+          orderId,
+          data,
+          customerId: data.customerId,
+          release,
+          actor
+        });
+        return {
+          alreadyProcessed: false,
+          customerId: cancelled.customerId,
+          notifies: cancelled.notifies,
+          shopNotifies: []
+        };
+      }
+
+      if (claims >= MAX_CLAIMS_PER_ORDER) {
+        const opened = await openAcceptClaimPaymentReview(tx, db, {
+          orderRef,
+          orderId,
+          data,
+          shopId,
+          customerId: data.customerId,
+          trigger: 'shop_not_found_claim_limit',
+          actor,
+          release
+        });
+        return {
+          alreadyProcessed: false,
+          customerId: opened.customerId,
+          notifies: opened.notifies,
+          shopNotifies: opened.shopNotifies
+        };
+      }
+
+      if (payment.status !== 'customer_claimed') {
+        return {
+          alreadyProcessed: true,
+          customerId: data.customerId || null,
+          notifies: [],
+          shopNotifies: []
+        };
+      }
+
+      const falseClaims = Number(payment.falseClaims) || 0;
+      tx.update(orderRef, {
+        'payment.status': 'pending',
+        'payment.claimedAt': null,
+        'payment.falseClaims': falseClaims + 1,
+        updatedAt: Timestamp.fromMillis(now)
+      });
+      if (userSnap && userSnap.exists) {
+        bumpCustomerStat(tx, userSnap, userRef, 'falseClaims');
+      }
+      appendEvent(tx, orderRef, {
+        type: 'payment_not_received',
+        actor,
+        data: { falseClaims: falseClaims + 1 }
+      }, data.customerId);
+      const variables = displayVariables(data, orderId);
+      return {
+        alreadyProcessed: false,
+        customerId: data.customerId || null,
+        notifies: [{ type: 'PAYMENT_NOT_RECEIVED_BY_SHOP', variables }],
+        shopNotifies: []
+      };
+    }
+
     if (!payment.customerUtr) {
       throw httpError(409, 'NOT_FOUND_REQUIRES_UTR', 'Not found requires a customer UTR');
     }
@@ -1631,6 +1913,35 @@ async function resolvePaymentReview({ orderId, outcome, reason, operator }) {
     };
 
     if (result === 'found') {
+      if (isAcceptThenPayFlow(data)) {
+        const release = await readUnpaidRelease(tx, db, {
+          customerId: data.customerId,
+          shopId: data.shopId
+        });
+        const shopId = data.shopId;
+        const outcome = await confirmAcceptThenPayReceived(tx, {
+          db,
+          orderRef,
+          shopId: data.shopId,
+          orderId,
+          data,
+          now: Date.now(),
+          release,
+          fromReview: true,
+          resolvedBy: operatorId
+        });
+        if (disputed) {
+          bumpShopStat(tx, shopSnap, shopRef, 'reviewsFoundAgainstShop');
+        }
+        return {
+          alreadyProcessed: false,
+          wrote: true,
+          customerId: outcome.customerId,
+          shopId: data.shopId || null,
+          notifies: outcome.notifies,
+          shopNotifies: [{ type: 'REVIEW_RESOLVED', variables }]
+        };
+      }
       if (!payment.customerUtr) {
         throw httpError(409, 'FULL_UTR_REQUIRED', 'Shop must confirm-payment with a full UTR');
       }
@@ -1682,7 +1993,17 @@ async function resolvePaymentReview({ orderId, outcome, reason, operator }) {
 
     if (result === 'not_found') {
       // MP7-1: money found after support not_found is a refund only, never a reopen (MP-8/help).
-      tx.update(orderRef, {
+      let nextItems = data.items;
+      if (isAcceptThenPayFlow(data) && data.stockDeducted === true) {
+        const restored = await restoreLines(tx, db, {
+          orderRef,
+          items: data.items,
+          actor,
+          customerId: data.customerId
+        });
+        nextItems = restored.items;
+      }
+      const notFoundPatch = {
         orderStatus: 'cancelled',
         closedReason: 'payment_not_verified',
         'cancellation.reason': 'payment_not_verified',
@@ -1691,7 +2012,11 @@ async function resolvePaymentReview({ orderId, outcome, reason, operator }) {
         'payment.status': 'not_verified',
         'payment.review.status': 'resolved',
         'payment.review.outcome': outcomeDoc
-      });
+      };
+      if (nextItems !== data.items) {
+        notFoundPatch.items = nextItems;
+      }
+      tx.update(orderRef, notFoundPatch);
       bumpCustomerStat(tx, userSnap, userRef, 'reportsNotVerified');
       appendEvent(tx, orderRef, {
         type: 'review_resolved',
@@ -1716,7 +2041,17 @@ async function resolvePaymentReview({ orderId, outcome, reason, operator }) {
 
     const existingRefunds = await readRefundDocs(tx, orderRef);
     const amount = reviewRefundAmount(data, payment, review);
-    tx.update(orderRef, {
+    let nextItems = data.items;
+    if (isAcceptThenPayFlow(data) && data.stockDeducted === true) {
+      const restored = await restoreLines(tx, db, {
+        orderRef,
+        items: data.items,
+        actor,
+        customerId: data.customerId
+      });
+      nextItems = restored.items;
+    }
+    const refundCancelPatch = {
       orderStatus: 'cancelled',
       closedReason: 'support_cancelled',
       'cancellation.reason': 'support_cancelled',
@@ -1726,13 +2061,22 @@ async function resolvePaymentReview({ orderId, outcome, reason, operator }) {
       ...arrivedAmountFields(amount, data),
       'payment.review.status': 'resolved',
       'payment.review.outcome': outcomeDoc
-    });
+    };
+    if (nextItems !== data.items) {
+      refundCancelPatch.items = nextItems;
+    }
+    tx.update(orderRef, refundCancelPatch);
     await createRefund(tx, {
       orderRef,
-      data: { ...data, orderStatus: 'cancelled', closedReason: 'support_cancelled' },
+      data: {
+        ...data,
+        orderStatus: 'cancelled',
+        closedReason: 'support_cancelled',
+        items: nextItems
+      },
       reason: 'review_refund',
       amount,
-      items: data.items,
+      items: nextItems,
       actor,
       eventReason: note,
       resultingOrderStatus: 'cancelled',

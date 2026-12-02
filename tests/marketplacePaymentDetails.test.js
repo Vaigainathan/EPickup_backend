@@ -9,6 +9,10 @@ describe('paymentDetailsAllowed', () => {
     expect(paymentDetailsAllowed({ orderStatus: 'awaiting_payment' })).toBe(true);
   });
 
+  it('blocks awaiting_acceptance', () => {
+    expect(paymentDetailsAllowed({ orderStatus: 'awaiting_acceptance' })).toBe(false);
+  });
+
   it('allows short payment status', () => {
     expect(paymentDetailsAllowed({
       orderStatus: 'preparing',

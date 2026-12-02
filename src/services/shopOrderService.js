@@ -37,6 +37,26 @@ const {
 } = require('./marketplace/marketplaceLinkedBookingCancel');
 const { presentMarketplaceDriverInfo } = require('./marketplace/presentMarketplaceDriverInfo');
 const { evaluateAdminMarketplaceCancel } = require('./marketplace/marketplaceAdminCancelPolicy');
+const { acceptShopOrder } = require('./marketplace/acceptShopOrder');
+const {
+  countsTowardUnpaidLock,
+  isAcceptThenPayFlow
+} = require('./marketplace/orderStateMachine');
+
+const { parseShopRejectReason } = require('./marketplace/shopRejectReason');
+
+async function restoreMarketplaceStockIfDeducted(tx, ref, data, actor) {
+  if (data.stockDeducted !== true) {
+    return data.items;
+  }
+  const restored = await restoreLines(tx, ref.firestore, {
+    orderRef: ref,
+    items: data.items,
+    actor,
+    customerId: data.customerId
+  });
+  return restored.items;
+}
 
 function refundRowsFromQuerySnap(snap) {
   const docs = snap && Array.isArray(snap.docs) ? snap.docs : [];
@@ -348,6 +368,15 @@ class ShopOrderService {
       customerName: data.customerSnapshot?.name ?? null,
       payerUpiName: data.customerSnapshot?.payerUpiName ?? null,
       closedReason: typeof data.closedReason === 'string' ? data.closedReason : null,
+      flow: typeof data.flow === 'string' ? data.flow : null,
+      acceptance: data.acceptance && typeof data.acceptance === 'object'
+        ? {
+          deadline: toIso(data.acceptance.deadline),
+          respondedAt: toIso(data.acceptance.respondedAt),
+          result: data.acceptance.result ?? null
+        }
+        : null,
+      stockDeducted: data.stockDeducted === true,
       help: await this.presentOrderHelp(id, data),
       refunds: loaded.map((refund) => presentShopRefund(refund, id, data))
     };
@@ -653,8 +682,9 @@ class ShopOrderService {
     };
   }
 
-  async rejectOrder(shopId, orderId, enforcement) {
+  async rejectOrder(shopId, orderId, enforcement, payload = {}) {
     const flags = await resolveEnforcement(enforcement);
+    const rejectChip = parseShopRejectReason(payload);
     const ref = this.orders().doc(orderId);
     const result = await this.runOwnedTransition(shopId, orderId, async (data, tx) => {
       if (data.orderStatus === 'payment_review') {
@@ -670,18 +700,23 @@ class ShopOrderService {
       if (data.orderStatus === 'cancelled') {
         return alreadyProcessed(data);
       }
+      const awaitingAcceptance = data.orderStatus === 'awaiting_acceptance';
       const payment = data.payment || {};
-      if (flags.utrBlocksReject && (payment.customerUtr || payment.officialUtr)) {
+      if (!awaitingAcceptance && flags.utrBlocksReject && (payment.customerUtr || payment.officialUtr)) {
         throw httpError(409, 'UTR_PRESENT', 'Use Received or Not found when a UTR exists');
       }
 
       const hasCustomerUtr = Boolean(payment.customerUtr);
       const db = ref.firestore;
-      const release = data.orderStatus === 'awaiting_payment'
+      const release = countsTowardUnpaidLock(data.orderStatus)
         ? await readUnpaidRelease(tx, db, { customerId: data.customerId, shopId: data.shopId })
         : null;
       const shopRef = db.collection('shops').doc(shopId);
       const shopSnap = await tx.get(shopRef);
+      let nextItems = data.items;
+      if (!awaitingAcceptance && isAcceptThenPayFlow(data) && data.stockDeducted === true) {
+        nextItems = await restoreMarketplaceStockIfDeducted(tx, ref, data, { type: 'shop', id: shopId });
+      }
       if (release) {
         writeUnpaidRelease(tx, release, orderId, true);
       }
@@ -696,7 +731,7 @@ class ShopOrderService {
       appendEvent(tx, ref, {
         type: 'rejected',
         actor: { type: 'shop', id: shopId },
-        data: !flags.utrBlocksReject && hasCustomerUtr ? { hadCustomerUtr: true } : null
+        data: !awaitingAcceptance && !flags.utrBlocksReject && hasCustomerUtr ? { hadCustomerUtr: true } : null
       }, data.customerId);
       const updates = {
         orderStatus: 'cancelled',
@@ -706,7 +741,19 @@ class ShopOrderService {
         'cancellation.cancelledBy': shopId,
         'cancellation.requestedBy': 'shop'
       };
-      if (!flags.utrBlocksReject && hasCustomerUtr) {
+      if (rejectChip) {
+        updates['cancellation.shopReason'] = rejectChip;
+      }
+      if (nextItems !== data.items) {
+        updates.items = nextItems;
+      }
+      if (awaitingAcceptance) {
+        updates['payment.status'] = 'cancelled';
+        if (data.acceptance) {
+          updates['acceptance.respondedAt'] = this.now();
+          updates['acceptance.result'] = 'rejected';
+        }
+      } else if (!flags.utrBlocksReject && hasCustomerUtr) {
         updates['cancellation.paidCheck'] = 'pending';
         updates['cancellation.paidCheckAt'] = this.now();
         updates['payment.status'] = 'customer_claimed';
@@ -715,18 +762,40 @@ class ShopOrderService {
       }
       return {
         updates,
-        notify: { type: 'ORDER_CANCELLED', reason: null }
+        notify: awaitingAcceptance
+          ? { type: 'ORDER_REJECTED_BY_SHOP', reason: rejectChip }
+          : { type: 'ORDER_CANCELLED', reason: null }
       };
     });
 
     if (!result.alreadyProcessed && result.notify) {
-      await this.notifyCustomer(result.order.customerId, 'ORDER_CANCELLED', {
+      const vars = {
         ...pushVariables(result.order, result.order.id),
         reasonLine: ' '
-      });
+      };
+      if (result.notify.type === 'ORDER_REJECTED_BY_SHOP') {
+        await this.notifyCustomer(result.order.customerId, 'ORDER_REJECTED_BY_SHOP', vars);
+      } else {
+        await this.notifyCustomer(result.order.customerId, 'ORDER_CANCELLED', vars);
+      }
     }
 
     return result;
+  }
+
+  async acceptOrder(shopId, orderId) {
+    const outcome = await acceptShopOrder({ shopId, orderId });
+    if (!outcome.alreadyProcessed && outcome.customerId) {
+      await this.notifyCustomer(outcome.customerId, 'ORDER_ACCEPTED_PAY_NOW', {
+        ...pushVariables(outcome.data, orderId),
+        expectedAmount: outcome.data.expectedAmount
+      });
+    }
+    const fresh = await this.orders().doc(orderId).get();
+    return {
+      alreadyProcessed: outcome.alreadyProcessed === true,
+      order: await this.presentOrder(fresh.id, fresh.data())
+    };
   }
 
   async markReady(shopId, orderId, options = {}) {
@@ -1122,7 +1191,7 @@ class ShopOrderService {
         });
       }
 
-      const release = data.orderStatus === 'awaiting_payment'
+      const release = countsTowardUnpaidLock(data.orderStatus)
         ? await readUnpaidRelease(tx, db, {
           customerId: data.customerId,
           shopId: data.shopId

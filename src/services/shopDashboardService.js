@@ -47,13 +47,16 @@ class ShopDashboardService {
       todayEarnings: 0,
       totalOrders: snapshot.size,
       awaitingPayment: 0,
+      awaitingAcceptance: 0,
       preparing: 0,
       ready: 0
     };
 
     snapshot.docs.forEach((doc) => {
       const data = doc.data() || {};
-      if (data.orderStatus === 'awaiting_payment') {
+      if (data.orderStatus === 'awaiting_acceptance') {
+        stats.awaitingAcceptance += 1;
+      } else if (data.orderStatus === 'awaiting_payment') {
         stats.awaitingPayment += 1;
       } else if (data.orderStatus === 'preparing') {
         stats.preparing += 1;

@@ -1,5 +1,5 @@
 const BURST_MS = 60 * 1000;
-const RING_NOTIFICATION_TYPES = new Set(['incoming_payment', 'INCOMING_PAYMENT']);
+const RING_NOTIFICATION_TYPES = new Set(['incoming_payment', 'INCOMING_PAYMENT', 'new_order', 'NEW_ORDER']);
 
 /** In-process last ring time per shop (fail-open if unavailable). */
 const lastRingAtByShop = new Map();

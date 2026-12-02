@@ -7,10 +7,13 @@ const {
   assertTransition,
   InvalidStateError,
   getMarketplaceEnforcement,
+  effectiveAcceptThenPay,
   _resetEnforcementCache
 } = require('../src/services/marketplace/orderStateMachine');
 
 const ALLOWED = [
+  ['awaiting_acceptance', 'awaiting_payment'],
+  ['awaiting_acceptance', 'cancelled'],
   ['awaiting_payment', 'preparing'],
   ['awaiting_payment', 'cancelled'],
   ['awaiting_payment', 'payment_review'],
@@ -90,7 +93,8 @@ describe('getMarketplaceEnforcement', () => {
 
     await expect(getMarketplaceEnforcement()).resolves.toEqual({
       newStatuses: false,
-      utrBlocksReject: false
+      utrBlocksReject: false,
+      acceptThenPay: false
     });
     await getMarketplaceEnforcement();
     expect(get).toHaveBeenCalledTimes(1);
@@ -106,7 +110,8 @@ describe('getMarketplaceEnforcement', () => {
 
     await expect(getMarketplaceEnforcement()).resolves.toEqual({
       newStatuses: true,
-      utrBlocksReject: false
+      utrBlocksReject: false,
+      acceptThenPay: false
     });
   });
 
@@ -122,12 +127,25 @@ describe('getMarketplaceEnforcement', () => {
 
     await expect(getMarketplaceEnforcement()).resolves.toEqual({
       newStatuses: false,
-      utrBlocksReject: false
+      utrBlocksReject: false,
+      acceptThenPay: false
     });
     await expect(getMarketplaceEnforcement()).resolves.toEqual({
       newStatuses: true,
-      utrBlocksReject: true
+      utrBlocksReject: true,
+      acceptThenPay: false
     });
     expect(get).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('effectiveAcceptThenPay', () => {
+  test('requires newStatuses when acceptThenPay is true', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(effectiveAcceptThenPay({ acceptThenPay: true, newStatuses: false })).toBe(false);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+    expect(effectiveAcceptThenPay({ acceptThenPay: true, newStatuses: true })).toBe(true);
+    expect(effectiveAcceptThenPay({ acceptThenPay: false, newStatuses: true })).toBe(false);
   });
 });

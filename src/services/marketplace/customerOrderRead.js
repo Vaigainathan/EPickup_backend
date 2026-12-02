@@ -11,6 +11,9 @@ const { paymentDetailsFromStored } = require('./createCustomerOrder');
 
 function paymentDetailsAllowed(data) {
   const source = data && typeof data === 'object' ? data : {};
+  if (source.orderStatus === 'awaiting_acceptance') {
+    return false;
+  }
   if (source.orderStatus === 'awaiting_payment') {
     return true;
   }

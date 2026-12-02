@@ -35,20 +35,23 @@ function presentEnforcement(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   return {
     newStatuses: source.newStatuses === true,
-    utrBlocksReject: source.utrBlocksReject === true
+    utrBlocksReject: source.utrBlocksReject === true,
+    acceptThenPay: source.acceptThenPay === true
   };
 }
 
 async function main() {
   const newStatusesRaw = argValue('--new-statuses');
   if (newStatusesRaw == null) {
-    console.error('Usage: node scripts/support/set-marketplace-enforcement.js --new-statuses true|false [--utr-blocks-reject true|false] [--apply]');
+    console.error('Usage: node scripts/support/set-marketplace-enforcement.js --new-statuses true|false [--utr-blocks-reject true|false] [--accept-then-pay true|false] [--apply]');
     process.exit(1);
   }
   const apply = process.argv.includes('--apply');
   const newStatuses = parseBool(newStatusesRaw, '--new-statuses');
   const utrRaw = argValue('--utr-blocks-reject');
   const utrBlocksReject = utrRaw == null ? undefined : parseBool(utrRaw, '--utr-blocks-reject');
+  const acceptRaw = argValue('--accept-then-pay');
+  const acceptThenPay = acceptRaw == null ? undefined : parseBool(acceptRaw, '--accept-then-pay');
 
   const { getFirestore } = require('../../src/services/firebase');
   getFirestore();
@@ -64,7 +67,8 @@ async function main() {
 
   const after = {
     newStatuses,
-    utrBlocksReject: utrBlocksReject !== undefined ? utrBlocksReject : before.utrBlocksReject
+    utrBlocksReject: utrBlocksReject !== undefined ? utrBlocksReject : before.utrBlocksReject,
+    acceptThenPay: acceptThenPay !== undefined ? acceptThenPay : before.acceptThenPay
   };
 
   console.log(JSON.stringify({

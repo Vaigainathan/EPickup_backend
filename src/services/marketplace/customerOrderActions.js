@@ -6,6 +6,7 @@ const { presentCustomerOrder } = require('./customerOrderView');
 const { appendEvent } = require('./orderEvents');
 const { createRefund, refundRemainder, readRefundDocs, refundNotifyVariables } = require('./refunds');
 const { restoreLines } = require('./stock');
+const { isAcceptThenPayFlow } = require('./orderStateMachine');
 const {
   marketplaceUtrNotifyVariables,
   marketplaceShopDisplayName,
@@ -590,6 +591,57 @@ async function cancelCustomerOrder({ customerId, orderId, idempotencyKey, nowMs 
         }
       };
     }
+    if (data.orderStatus === 'awaiting_acceptance') {
+      const lockRef = db.collection('marketplaceLocks').doc(`${customerId}_${data.shopId}`);
+      const userRef = db.collection('users').doc(customerId);
+      const lockSnap = await tx.get(lockRef);
+      const userSnap = await tx.get(userRef);
+      const at = Timestamp.fromMillis(now);
+      const reason = 'customer_unpaid_cancel';
+      const nextCancellation = {
+        reason,
+        cancelledBy: 'customer',
+        requestedBy: 'customer',
+        cancelledAt: at
+      };
+      const linkedCancel = applyLinkedBookingCancelFromRead(tx, linkedRead, reason);
+      tx.update(orderRef, {
+        orderStatus: 'cancelled',
+        closedReason: reason,
+        cancellation: nextCancellation,
+        'payment.status': 'cancelled',
+        updatedAt: at
+      });
+      const lockData = lockSnap.exists ? (lockSnap.data() || {}) : null;
+      if (lockData && lockData.orderId === orderId) {
+        tx.delete(lockRef);
+      }
+      const unpaidCount = unpaidCountOf(userSnap);
+      if (unpaidCount > 0) {
+        tx.update(userRef, {
+          'customer.marketplace.unpaidCount': unpaidCount - 1
+        });
+      }
+      appendEvent(tx, orderRef, {
+        type: 'cancelled',
+        actor: { type: 'customer', id: customerId },
+        data: { reason }
+      }, data.customerId);
+      return {
+        replay: false,
+        shopId: data.shopId,
+        displayId: digitsDisplayId(data.displayId),
+        linkedCancel,
+        data: {
+          ...data,
+          orderStatus: 'cancelled',
+          closedReason: reason,
+          cancellation: nextCancellation,
+          payment: { ...payment, status: 'cancelled' },
+          updatedAt: at
+        }
+      };
+    }
     if (data.orderStatus !== 'awaiting_payment') {
       throw httpError(409, 'CANCEL_NOT_ALLOWED', 'This order cannot be cancelled');
     }
@@ -616,13 +668,27 @@ async function cancelCustomerOrder({ customerId, orderId, idempotencyKey, nowMs 
       status: hasUtr ? payment.status : 'cancelled'
     };
     const linkedCancel = applyLinkedBookingCancelFromRead(tx, linkedRead, reason);
-    tx.update(orderRef, {
+    let nextItems = data.items;
+    if (isAcceptThenPayFlow(data) && data.stockDeducted === true && !hasUtr) {
+      const restored = await restoreLines(tx, db, {
+        orderRef,
+        items: data.items,
+        actor: { type: 'customer', id: customerId },
+        customerId
+      });
+      nextItems = restored.items;
+    }
+    const cancelPatch = {
       orderStatus: 'cancelled',
       closedReason: reason,
       cancellation: nextCancellation,
       'payment.status': nextPayment.status,
       updatedAt: at
-    });
+    };
+    if (nextItems !== data.items) {
+      cancelPatch.items = nextItems;
+    }
+    tx.update(orderRef, cancelPatch);
     const lockData = lockSnap.exists ? (lockSnap.data() || {}) : null;
     if (lockData && lockData.orderId === orderId) {
       tx.delete(lockRef);

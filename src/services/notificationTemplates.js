@@ -284,10 +284,30 @@ const NOTIFICATION_TEMPLATES = {
       body: 'Shop order {{displayId}} closed — payment wasn\'t confirmed',
       data: { type: 'order_closed_unconfirmed', action: 'order' }
     },
+    NEW_ORDER: {
+      title: 'New order',
+      body: '{{customerName}} placed order {{displayId}} — accept or reject',
+      data: { type: 'new_order', action: 'order' }
+    },
     INCOMING_PAYMENT: {
       title: 'New order to confirm',
       body: '₹{{expectedAmount}} incoming from {{customerName}} — confirm when received',
       data: { type: 'incoming_payment', action: 'order' }
+    },
+    ORDER_ACCEPTED_PAY_NOW: {
+      title: 'Order accepted — pay now',
+      body: '{{shopName}} accepted order {{displayId}}. Pay ₹{{expectedAmount}} within 15 minutes',
+      data: { type: 'order_accepted_pay_now', action: 'pay' }
+    },
+    ORDER_REJECTED_BY_SHOP: {
+      title: 'Order rejected',
+      body: '{{shopName}} could not accept order {{displayId}}',
+      data: { type: 'order_rejected_by_shop', action: 'order' }
+    },
+    ORDER_NO_RESPONSE: {
+      title: 'No response from shop',
+      body: 'Order {{displayId}} was cancelled — {{shopName}} did not respond in time',
+      data: { type: 'order_no_response', action: 'order' }
     },
     UTR_SUBMITTED: {
       title: 'UTR entered',

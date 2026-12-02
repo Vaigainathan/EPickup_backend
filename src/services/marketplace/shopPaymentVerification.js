@@ -50,7 +50,8 @@ async function resolveEnforcement(enforcement) {
   if (enforcement !== undefined && enforcement !== null) {
     return {
       newStatuses: enforcement.newStatuses === true,
-      utrBlocksReject: enforcement.utrBlocksReject === true
+      utrBlocksReject: enforcement.utrBlocksReject === true,
+      acceptThenPay: enforcement.acceptThenPay === true
     };
   }
   return getMarketplaceEnforcement();

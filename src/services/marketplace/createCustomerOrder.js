@@ -9,6 +9,11 @@ const { isPoolEnabled, allocateInTransaction } = require('../orderNumberPool');
 const displayIdService = require('../displayIdService');
 const { assertMarketplaceProfileNotRestricted } = require('./customerMarketplaceRestriction');
 const { httpError } = require('./httpError');
+const {
+  parseEnforcement,
+  effectiveAcceptThenPay,
+  ACCEPT_THEN_PAY_FLOW
+} = require('./orderStateMachine');
 const { validateIndianMobile } = require('../../validators/customerAddress');
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -84,6 +89,7 @@ function readLimits(settingsData) {
     maxQty: Number(pick('MAX_QTY_PER_LINE')),
     maxUnpaid: Number(pick('MAX_UNPAID_ORDERS_PER_CUSTOMER')),
     timeoutMs: Number(pick('PAYMENT_TIMEOUT_MS')),
+    acceptTimeoutMinutes: Number(pick('ACCEPT_TIMEOUT_MINUTES')),
     policyGroupA: pick('POLICY_GROUP_A')
   };
 }
@@ -410,12 +416,13 @@ function paymentDetailsFromStored(data) {
   return details;
 }
 
-function successBody(id, data) {
+function successBody(id, data, options = {}) {
+  const omitPaymentDetails = options.omitPaymentDetails === true;
   return {
     success: true,
     data: {
       order: presentCustomerOrder({ id, ...data }),
-      paymentDetails: paymentDetailsFromStored(data)
+      paymentDetails: omitPaymentDetails ? null : paymentDetailsFromStored(data)
     }
   };
 }
@@ -577,14 +584,21 @@ async function createMarketplaceOrder({ customerId, idempotencyKey, body }) {
       });
     }
 
-    const awaitingSnap = await tx.get(db.collection('marketplaceOrders')
-      .where('shopId', '==', shopId)
-      .where('orderStatus', 'in', UNPAID_AMOUNT_STATUSES));
-    const occupied = blockingExpectedPaise(awaitingSnap.docs.map((doc) => doc.data()));
+    const settingsData = settingsSnap.exists ? settingsSnap.data() : null;
+    const enforcement = parseEnforcement(settingsData);
+    const acceptThenPay = effectiveAcceptThenPay(enforcement);
+
     const itemsTotalPaise = sumItemsTotalPaise(classified.goodLines);
-    const adjustment = chooseAmountAdjustment(itemsTotalPaise, occupied);
-    if (!adjustment) {
-      throw httpError(409, 'SHOP_BUSY', 'This shop has too many unpaid orders at this amount');
+    let adjustment = null;
+    if (!acceptThenPay) {
+      const awaitingSnap = await tx.get(db.collection('marketplaceOrders')
+        .where('shopId', '==', shopId)
+        .where('orderStatus', 'in', UNPAID_AMOUNT_STATUSES));
+      const occupied = blockingExpectedPaise(awaitingSnap.docs.map((doc) => doc.data()));
+      adjustment = chooseAmountAdjustment(itemsTotalPaise, occupied);
+      if (!adjustment) {
+        throw httpError(409, 'SHOP_BUSY', 'This shop has too many unpaid orders at this amount');
+      }
     }
 
     const nowMs = Date.now();
@@ -619,6 +633,9 @@ async function createMarketplaceOrder({ customerId, idempotencyKey, body }) {
 
     const itemsTotal = rupeesFromPaise(itemsTotalPaise);
     const now = Timestamp.fromMillis(nowMs);
+    const acceptMinutes = Number.isFinite(limits.acceptTimeoutMinutes) && limits.acceptTimeoutMinutes > 0
+      ? limits.acceptTimeoutMinutes
+      : MARKETPLACE_DEFAULTS.ACCEPT_TIMEOUT_MINUTES;
     const orderData = {
       shopId,
       customerId,
@@ -626,14 +643,11 @@ async function createMarketplaceOrder({ customerId, idempotencyKey, body }) {
       itemsTotal,
       itemsTotalPaise,
       deliveryFee: 0,
-      expectedAmount: adjustment.expectedAmount,
-      expectedAmountPaise: adjustment.expectedAmountPaise,
-      amountAdjustmentPaise: adjustment.amountAdjustmentPaise,
       deliveryAddress: snapshotDeliveryAddress(address, customerData, {
         addressId: body.addressId,
         coordinates: deliveryCoords
       }),
-      orderStatus: 'awaiting_payment',
+      orderStatus: acceptThenPay ? 'awaiting_acceptance' : 'awaiting_payment',
       paymentMethod: 'upi',
       payment: {
         status: 'pending',
@@ -652,10 +666,6 @@ async function createMarketplaceOrder({ customerId, idempotencyKey, body }) {
         reason: null,
         cancelledAt: null,
         cancelledBy: null
-      },
-      window: {
-        start: Timestamp.fromMillis(nowMs),
-        end: Timestamp.fromMillis(nowMs + limits.timeoutMs)
       },
       verifiedPayeeName,
       policyGroup: policyGroupFor(shopIdentity.shopType, limits.policyGroupA),
@@ -677,6 +687,23 @@ async function createMarketplaceOrder({ customerId, idempotencyKey, body }) {
       updatedAt: now
     };
 
+    if (acceptThenPay) {
+      orderData.flow = ACCEPT_THEN_PAY_FLOW;
+      orderData.acceptance = {
+        deadline: Timestamp.fromMillis(nowMs + (acceptMinutes * 60 * 1000)),
+        respondedAt: null,
+        result: null
+      };
+    } else {
+      orderData.expectedAmount = adjustment.expectedAmount;
+      orderData.expectedAmountPaise = adjustment.expectedAmountPaise;
+      orderData.amountAdjustmentPaise = adjustment.amountAdjustmentPaise;
+      orderData.window = {
+        start: Timestamp.fromMillis(nowMs),
+        end: Timestamp.fromMillis(nowMs + limits.timeoutMs)
+      };
+    }
+
     tx.set(orderRef, orderData);
     tx.set(lockRef, { orderId: resolvedOrderId, createdAt: now });
     tx.update(customerRef, {
@@ -688,30 +715,55 @@ async function createMarketplaceOrder({ customerId, idempotencyKey, body }) {
       actor: { type: 'customer', id: customerId },
       data: { orderId: resolvedOrderId, shopId }
     }, customerId);
-    appendEvent(tx, orderRef, {
-      type: 'payment_details_issued',
-      actor: { type: 'system', id: 'marketplace' },
-      data: {
-        expectedAmount: adjustment.expectedAmount,
-        expectedAmountPaise: adjustment.expectedAmountPaise,
-        upiId: shopUpiId
-      }
-    }, customerId);
+    if (!acceptThenPay) {
+      appendEvent(tx, orderRef, {
+        type: 'payment_details_issued',
+        actor: { type: 'system', id: 'marketplace' },
+        data: {
+          expectedAmount: adjustment.expectedAmount,
+          expectedAmountPaise: adjustment.expectedAmountPaise,
+          upiId: shopUpiId
+        }
+      }, customerId);
+    }
 
     const customerName = orderData.customerSnapshot.name;
 
-    return { replay: false, data: orderData, shopId, displayId, customerName };
+    return {
+      replay: false,
+      data: orderData,
+      shopId,
+      displayId,
+      customerName,
+      acceptThenPay
+    };
   });
 
   if (!created.replay) {
     try {
       const notificationService = require('../notificationService');
       const { marketplacePushVariables } = require('./marketplacePush');
-      await notificationService.sendTemplateNotification(created.shopId, 'MARKETPLACE', 'INCOMING_PAYMENT', {
+      const variables = {
         ...marketplacePushVariables(created.data, resolvedOrderId),
-        customerName: created.customerName,
-        expectedAmount: created.data.expectedAmount
-      });
+        customerName: created.customerName
+      };
+      if (created.acceptThenPay) {
+        variables.expectedAmount = created.data.itemsTotal;
+        await notificationService.sendTemplateNotification(
+          created.shopId,
+          'MARKETPLACE',
+          'NEW_ORDER',
+          variables
+        );
+      } else {
+        variables.expectedAmount = created.data.expectedAmount;
+        await notificationService.sendTemplateNotification(
+          created.shopId,
+          'MARKETPLACE',
+          'INCOMING_PAYMENT',
+          variables
+        );
+      }
     } catch (error) {
       console.error('❌ [MARKETPLACE_ORDER] Shop notification failed:', error.message);
     }
@@ -719,7 +771,9 @@ async function createMarketplaceOrder({ customerId, idempotencyKey, body }) {
 
   return {
     status: created.replay ? 200 : 201,
-    body: successBody(resolvedOrderId, created.data)
+    body: successBody(resolvedOrderId, created.data, {
+      omitPaymentDetails: created.data && created.data.orderStatus === 'awaiting_acceptance'
+    })
   };
 }
 

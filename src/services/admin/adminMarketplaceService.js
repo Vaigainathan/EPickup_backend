@@ -13,7 +13,8 @@ function presentEnforcement(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   return {
     newStatuses: source.newStatuses === true,
-    utrBlocksReject: source.utrBlocksReject === true
+    utrBlocksReject: source.utrBlocksReject === true,
+    acceptThenPay: source.acceptThenPay === true
   };
 }
 

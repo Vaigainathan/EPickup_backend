@@ -9,7 +9,11 @@ const MARKETPLACE_ALLOWED_ACTIONS = new Set(['order', 'pay', 'refund', 'tracking
 
 /** §17 Tap opens → action (per MARKETPLACE template key). */
 const MARKETPLACE_TEMPLATE_ACTION = {
+  NEW_ORDER: 'order',
   INCOMING_PAYMENT: 'order',
+  ORDER_ACCEPTED_PAY_NOW: 'pay',
+  ORDER_REJECTED_BY_SHOP: 'order',
+  ORDER_NO_RESPONSE: 'order',
   UTR_NUDGE: 'pay',
   UTR_SUBMITTED: 'order',
   PAYMENT_REMINDER: 'order',

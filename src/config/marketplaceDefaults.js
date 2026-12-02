@@ -2,6 +2,7 @@ const HELD_KEYS = ['PAYMENT_TIMEOUT_MS'];
 
 const MARKETPLACE_DEFAULTS = {
   PAYMENT_TIMEOUT_MS: 900000,
+  ACCEPT_TIMEOUT_MINUTES: 10,
   PAYMENT_GRACE_MINUTES: 5,
   UTR_NUDGE_MINUTES: 3,
   REMINDER_MINUTES: [5, 10],
@@ -31,7 +32,7 @@ const MARKETPLACE_DEFAULTS = {
   NEW_SHOP_BOOST_DAYS: 30,
   RATING_PRIOR_WEIGHT: 5,
   ORDER_NUMBER_ALERT_RATIO: 0.8,
-  MARKETPLACE_ENFORCEMENT: { newStatuses: false, utrBlocksReject: false }
+  MARKETPLACE_ENFORCEMENT: { newStatuses: false, utrBlocksReject: false, acceptThenPay: false }
 };
 
 function formatValue(value) {

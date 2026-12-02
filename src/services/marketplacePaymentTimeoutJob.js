@@ -7,6 +7,8 @@ const { getMarketplaceEnforcement } = require('./marketplace/orderStateMachine')
 const { appendEvent, bumpOrderSignal } = require('./marketplace/orderEvents');
 const { createRefund, readRefundDocs } = require('./marketplace/refunds');
 const { isShortBalanceExpired } = require('./marketplace/shopPaymentVerification');
+const { restoreLines } = require('./marketplace/stock');
+const { isAcceptThenPayFlow } = require('./marketplace/orderStateMachine');
 const { marketplacePushVariables, digitsDisplayId } = require('./marketplace/marketplacePush');
 
 const SETTINGS_DOC = ['appSettings', 'marketplace'];
@@ -119,6 +121,12 @@ class MarketplacePaymentTimeoutJob {
       .where('window.start', '<=', admin.firestore.Timestamp.fromMillis(nowMs))
       .get();
     awaitingSnap.docs.forEach((doc) => candidates.push({ doc, lane: 'awaiting' }));
+
+    const acceptanceSnap = await db.collection('marketplaceOrders')
+      .where('orderStatus', '==', 'awaiting_acceptance')
+      .where('acceptance.deadline', '<=', admin.firestore.Timestamp.fromMillis(nowMs))
+      .get();
+    acceptanceSnap.docs.forEach((doc) => candidates.push({ doc, lane: 'acceptance' }));
 
     const balanceSnap = await db.collection('marketplaceOrders')
       .where('payment.status', '==', 'short')
@@ -261,12 +269,14 @@ class MarketplacePaymentTimeoutJob {
       const shopId = data.shopId || null;
       const leavesAwaiting = action.kind === 'timeout_review'
         || action.kind === 'timeout_unconfirmed'
-        || action.kind === 'balance_expired';
+        || action.kind === 'balance_expired'
+        || action.kind === 'acceptance_no_response'
+        || action.kind === 'payment_window_expired';
       const lockRef = leavesAwaiting && customerId && shopId
         ? db.collection('marketplaceLocks').doc(`${customerId}_${shopId}`)
         : null;
       const userRef = leavesAwaiting && customerId ? db.collection('users').doc(customerId) : null;
-      const shopRef = action.kind === 'timeout_review' && shopId
+      const shopRef = (action.kind === 'timeout_review' || action.kind === 'acceptance_no_response') && shopId
         ? db.collection('shops').doc(shopId)
         : null;
       const lockSnap = lockRef ? await tx.get(lockRef) : null;
@@ -432,6 +442,70 @@ class MarketplacePaymentTimeoutJob {
           hoursOpen: action.hoursOpen
         }];
         bumpOrderSignal(tx, orderRef, data.customerId, signalTypeForActionKind(action.kind));
+      } else if (action.kind === 'acceptance_no_response') {
+        tx.update(orderRef, {
+          orderStatus: 'cancelled',
+          closedReason: 'shop_no_response',
+          'cancellation.reason': 'shop_no_response',
+          'cancellation.cancelledAt': at,
+          'cancellation.cancelledBy': 'system',
+          'payment.status': 'cancelled',
+          'acceptance.respondedAt': at,
+          'acceptance.result': 'no_response',
+          updatedAt: at
+        });
+        releaseLock(tx, lockRef, lockSnap, userRef, userSnap, orderRef.id);
+        if (shopRef && shopSnap && shopSnap.exists) {
+          const stats = (shopSnap.data() || {}).marketplaceStats || {};
+          const count = Number(stats.noResponses);
+          tx.update(shopRef, {
+            'marketplaceStats.noResponses': (Number.isFinite(count) ? count : 0) + 1
+          });
+        }
+        appendEvent(tx, orderRef, {
+          type: 'cancelled',
+          actor: JOB_ACTOR,
+          reason: 'shop_no_response',
+          data: { reason: 'shop_no_response' }
+        }, data.customerId);
+        notifies = [
+          { audience: 'customer', id: customerId, template: 'ORDER_NO_RESPONSE', variables },
+          { audience: 'shop', id: shopId, template: 'ORDER_NO_RESPONSE', variables }
+        ];
+        bumpOrderSignal(tx, orderRef, data.customerId, signalTypeForActionKind(action.kind));
+      } else if (action.kind === 'payment_window_expired') {
+        let nextItems = data.items;
+        if (data.stockDeducted === true) {
+          const restored = await restoreLines(tx, db, {
+            orderRef,
+            items: data.items,
+            actor: JOB_ACTOR,
+            customerId: data.customerId
+          });
+          nextItems = restored.items;
+        }
+        const patch = {
+          orderStatus: 'cancelled',
+          closedReason: 'payment_window_expired',
+          'cancellation.reason': 'payment_window_expired',
+          'cancellation.cancelledAt': at,
+          'cancellation.cancelledBy': 'system',
+          'payment.status': 'cancelled',
+          updatedAt: at
+        };
+        if (nextItems !== data.items) {
+          patch.items = nextItems;
+        }
+        tx.update(orderRef, patch);
+        releaseLock(tx, lockRef, lockSnap, userRef, userSnap, orderRef.id);
+        appendEvent(tx, orderRef, {
+          type: 'cancelled',
+          actor: JOB_ACTOR,
+          reason: 'payment_window_expired',
+          data: { reason: 'payment_window_expired' }
+        }, data.customerId);
+        notifies = [{ audience: 'customer', id: customerId, template: 'PAYMENT_NOT_CONFIRMED', variables }];
+        bumpOrderSignal(tx, orderRef, data.customerId, signalTypeForActionKind(action.kind));
       }
 
       return { changed: true, kind: action.kind, notifies };
@@ -544,6 +618,13 @@ function decideAwaiting(data, nowMs, settings) {
   }
   const endMs = millisOf(data.window && data.window.end);
   if (Number.isFinite(endMs) && nowMs >= endMs) {
+    if (isAcceptThenPayFlow(data)) {
+      if (hasCustomerUtr(payment)) {
+        // TODO accept-then-pay slice 2: claimed orders past payment window
+        return null;
+      }
+      return { kind: 'payment_window_expired' };
+    }
     if (hasCustomerUtr(payment)) {
       return { kind: 'timeout_review' };
     }
@@ -638,14 +719,39 @@ function signalTypeForActionKind(kind) {
       return 'cancelled';
     case 'review_escalated':
       return 'review_escalated';
+    case 'acceptance_no_response':
+      return 'cancelled';
+    case 'payment_window_expired':
+      return 'cancelled';
     default:
       return 'timed_out';
   }
 }
 
+function decideAcceptance(data, nowMs) {
+  if (data.orderStatus !== 'awaiting_acceptance') {
+    return null;
+  }
+  if (data.flow !== 'accept_then_pay') {
+    return null;
+  }
+  const acceptance = data.acceptance && typeof data.acceptance === 'object' ? data.acceptance : null;
+  if (!acceptance || acceptance.result) {
+    return null;
+  }
+  const deadlineMs = millisOf(acceptance.deadline);
+  if (!Number.isFinite(deadlineMs) || nowMs < deadlineMs) {
+    return null;
+  }
+  return { kind: 'acceptance_no_response' };
+}
+
 function decideForLane(lane, data, nowMs, settings) {
   if (lane === 'awaiting') {
     return decideAwaiting(data, nowMs, settings);
+  }
+  if (lane === 'acceptance') {
+    return decideAcceptance(data, nowMs);
   }
   if (lane === 'balance') {
     return decideBalance(data, nowMs);

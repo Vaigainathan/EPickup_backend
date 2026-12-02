@@ -191,6 +191,17 @@ function presentShopSnapshot(snapshot) {
   };
 }
 
+function presentAcceptance(acceptance) {
+  if (!acceptance || typeof acceptance !== 'object') {
+    return null;
+  }
+  return {
+    deadline: toIso(acceptance.deadline),
+    respondedAt: toIso(acceptance.respondedAt),
+    result: acceptance.result ?? null
+  };
+}
+
 function presentCustomerReview(review) {
   if (!review || typeof review !== 'object') {
     return null;
@@ -239,6 +250,9 @@ function presentCustomerOrder(order) {
       riderNoteText: source.riderNoteText ?? null
     },
     orderStatus: source.orderStatus ?? null,
+    flow: typeof source.flow === 'string' ? source.flow : null,
+    acceptance: presentAcceptance(source.acceptance),
+    stockDeducted: source.stockDeducted === true,
     displayId: source.displayId ?? null,
     handedOverAt: toIso(source.handedOverAt),
     linkedBookingId: source.linkedBookingId ?? null,

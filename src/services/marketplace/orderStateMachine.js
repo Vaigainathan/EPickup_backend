@@ -1,6 +1,9 @@
 const { getFirestore } = require('../firebase');
 
+const ACCEPT_THEN_PAY_FLOW = 'accept_then_pay';
+
 const ORDER_STATUSES = [
+  'awaiting_acceptance',
   'awaiting_payment',
   'payment_unconfirmed',
   'payment_review',
@@ -26,6 +29,7 @@ const PAYMENT_STATUSES = [
 ];
 
 const ALLOWED_TRANSITIONS = {
+  awaiting_acceptance: ['awaiting_payment', 'cancelled'],
   awaiting_payment: ['preparing', 'cancelled', 'payment_review', 'payment_unconfirmed', 'awaiting_payment'],
   payment_unconfirmed: ['preparing', 'payment_review', 'cancelled'],
   payment_review: ['preparing', 'cancelled'],
@@ -42,7 +46,9 @@ const ONGOING_ORDER_STATUSES = ORDER_STATUSES.filter(
 );
 
 const ENFORCEMENT_TTL_MS = 60 * 1000;
-const DEFAULT_ENFORCEMENT = { newStatuses: false, utrBlocksReject: false };
+const DEFAULT_ENFORCEMENT = { newStatuses: false, utrBlocksReject: false, acceptThenPay: false };
+
+const UNPAID_LOCK_STATUSES = new Set(['awaiting_payment', 'awaiting_acceptance']);
 
 let enforcementCache = null;
 let enforcementCachedAt = 0;
@@ -80,8 +86,32 @@ function parseEnforcement(data) {
   }
   return {
     newStatuses: coerceFlag(raw.newStatuses),
-    utrBlocksReject: coerceFlag(raw.utrBlocksReject)
+    utrBlocksReject: coerceFlag(raw.utrBlocksReject),
+    acceptThenPay: coerceFlag(raw.acceptThenPay)
   };
+}
+
+function effectiveAcceptThenPay(enforcement) {
+  const flags = enforcement && typeof enforcement === 'object' ? enforcement : DEFAULT_ENFORCEMENT;
+  if (flags.acceptThenPay !== true) {
+    return false;
+  }
+  if (flags.newStatuses !== true) {
+    console.warn(
+      '⚠️ [MARKETPLACE] acceptThenPay is true but newStatuses is false — accept-then-pay is disabled'
+    );
+    return false;
+  }
+  return true;
+}
+
+function isAcceptThenPayFlow(data) {
+  const source = data && typeof data === 'object' ? data : {};
+  return source.flow === ACCEPT_THEN_PAY_FLOW;
+}
+
+function countsTowardUnpaidLock(orderStatus) {
+  return UNPAID_LOCK_STATUSES.has(orderStatus);
 }
 
 function _resetEnforcementCache() {
@@ -115,5 +145,10 @@ module.exports = {
   InvalidStateError,
   assertTransition,
   getMarketplaceEnforcement,
-  _resetEnforcementCache
+  _resetEnforcementCache,
+  ACCEPT_THEN_PAY_FLOW,
+  effectiveAcceptThenPay,
+  isAcceptThenPayFlow,
+  countsTowardUnpaidLock,
+  parseEnforcement
 };

@@ -99,9 +99,27 @@ router.post('/:id/amount-differs', authMiddleware, requireRole(['shop']), async 
   });
 });
 
+router.post('/:id/accept', authMiddleware, requireRole(['shop']), async (req, res) => {
+  return withShop(req, res, async (shopId) => {
+    const result = await shopOrderService.acceptOrder(shopId, req.params.id);
+    if (result.alreadyProcessed) {
+      return res.json({
+        success: true,
+        message: 'Already processed',
+        data: { order: result.order }
+      });
+    }
+    return res.json({
+      success: true,
+      message: 'Order accepted',
+      data: { order: result.order }
+    });
+  });
+});
+
 router.post('/:id/reject', authMiddleware, requireRole(['shop']), async (req, res) => {
   return withShop(req, res, async (shopId) => {
-    const result = await shopOrderService.rejectOrder(shopId, req.params.id);
+    const result = await shopOrderService.rejectOrder(shopId, req.params.id, undefined, req.body || {});
     return sendTransition(res, result, 'Order rejected');
   });
 });

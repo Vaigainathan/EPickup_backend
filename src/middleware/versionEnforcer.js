@@ -152,7 +152,7 @@ async function versionEnforcer(req, res, next) {
     }
     
     // Validate app type
-    const validAppTypes = ['customer', 'driver'];
+    const validAppTypes = ['customer', 'driver', 'shop'];
     if (!validAppTypes.includes(appType)) {
       console.warn(`⚠️ [VersionEnforcer] Invalid app type: ${appType}`);
       return next();

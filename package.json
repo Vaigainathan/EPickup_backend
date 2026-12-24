@@ -23,9 +23,9 @@
     "validate:security": "node scripts/validate-security.js",
     "test:all": "node scripts/test-all-services.js",
     "create-indexes": "node scripts/setup-firebase-indexes.js",
-    "deploy:firestore-rules": "firebase deploy --only firestore:rules",
-    "deploy:storage-rules": "firebase deploy --only storage",
-    "deploy:firestore-indexes": "firebase deploy --only firestore:indexes",
+    "deploy:firestore-rules": "node scripts/print-guarded-deploy-usage.js",
+    "deploy:storage-rules": "node scripts/print-guarded-deploy-usage.js",
+    "deploy:firestore-indexes": "node scripts/deploy-firebase-indexes.js",
     "verify:realtime": "node scripts/verify-realtime-setup.js",
     "deploy:prepare": "bash scripts/deploy-to-render.sh",
     "cleanup:database": "node scripts/cleanup-database.js",
@@ -77,6 +77,7 @@
     "morgan": "^1.10.0",
     "multer": "^2.0.0-rc.4",
     "node-cache": "^5.1.2",
+    "node-cron": "^4.6.0",
     "nodemailer": "^8.0.4",
     "pdfkit": "^0.14.0",
     "razorpay": "^2.9.6",
@@ -116,5 +117,9 @@
   "bugs": {
     "url": "https://github.com/epickup/backend/issues"
   },
-  "homepage": "https://github.com/epickup/backend#readme"
+  "homepage": "https://github.com/epickup/backend#readme",
+  "allowScripts": {
+    "protobufjs@7.6.5": true,
+    "sharp": true
+  }
 }

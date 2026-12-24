@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const { debugLog } = require('../utils/debugLog');
 const { getFirestore } = require('../services/firebase');
 
 /**
@@ -140,23 +141,37 @@ const authMiddleware = async (req, res, next) => {
       });
     }
 
+    // ✅ CRITICAL FIX: Prefer userType from JWT token (more authoritative)
+    const userType = decodedToken.userType || userData.userType;
+
     // Check if user is active (default to true if undefined)
     if (userData.isActive === false) {
+      const inactiveCode = userType === 'admin' ? 'ADMIN_INACTIVE' : 'USER_INACTIVE';
       return res.status(403).json({
         success: false,
         error: {
-          code: 'USER_INACTIVE',
-          message: 'Account deactivated',
-          details: 'Your account has been deactivated. Please contact support.'
+          code: inactiveCode,
+          message: userType === 'admin'
+            ? 'This admin account is disabled'
+            : 'Your account is deactivated, contact support to reactivate',
+          details: userType === 'admin'
+            ? 'This admin account is disabled'
+            : 'Your account is deactivated, contact support to reactivate'
         },
         timestamp: new Date().toISOString()
       });
     }
 
-    // ✅ CRITICAL FIX: Prefer userType from JWT token (more authoritative)
-    // JWT token contains the correct userType when it was issued
-    // Fallback to Firestore userType if token doesn't have it
-    const userType = decodedToken.userType || userData.userType;
+    if (userType === 'admin' && (userData.accountStatus === 'inactive' || userData.accountStatus === 'disabled')) {
+      return res.status(403).json({
+        success: false,
+        error: {
+          code: 'ADMIN_INACTIVE',
+          message: 'This admin account is disabled'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
     
     // ✅ CRITICAL FIX: Ensure userType is never undefined
     if (!userType) {
@@ -226,15 +241,21 @@ const authMiddleware = async (req, res, next) => {
     // ✅ CRITICAL FIX: Spread userData first, then override userType to ensure correct value
     // ✅ phoneFromToken already declared above (line 180), reuse it here
     
+    const { normalizeAdminRole } = require('../constants/adminRoles');
+    const resolvedRole = userType === 'admin'
+      ? normalizeAdminRole(userId, decodedToken.role || userData.role)
+      : (decodedToken.role || userData.role);
+
     req.user = {
       ...userData,
       uid: userId,
       phone: phoneFromToken || userData.phone || null, // ✅ Ensure phone is never undefined (phoneFromToken from line 180)
-      userType: userType // ✅ Override userType from Firestore with token userType
+      userType: userType, // ✅ Override userType from Firestore with token userType
+      role: resolvedRole
     };
     
     // ✅ IMPROVED LOGGING: Show both Firestore and token userType for clarity
-    console.log('✅ [AUTH] User authenticated:', {
+    debugLog('✅ [AUTH] User authenticated:', {
       userId,
       userType: userType,
       source: decodedToken.userType ? 'JWT_TOKEN' : 'FIRESTORE',
@@ -444,7 +465,7 @@ const requireRole = (allowedRoles) => {
     }
 
     // Log the user type for debugging
-    console.log('🔍 [AUTH] Role check:', {
+    debugLog('🔍 [AUTH] Role check:', {
       userId: req.user.uid,
       userType: req.user.userType,
       allowedRoles: allowedRoles,
@@ -483,10 +504,201 @@ const requireCustomer = requireRole(['customer']);
  */
 const requireDriver = requireRole(['driver']);
 
+const adminVerificationCache = new Map();
+const ADMIN_VERIFICATION_TTL_MS = 60 * 1000;
+
+function getCachedAdminVerification(uid) {
+  const entry = adminVerificationCache.get(uid);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    if (entry) {
+      adminVerificationCache.delete(uid);
+    }
+    return null;
+  }
+  return entry;
+}
+
+function setCachedAdminVerification(uid, role) {
+  adminVerificationCache.set(uid, {
+    role,
+    expiresAt: Date.now() + ADMIN_VERIFICATION_TTL_MS
+  });
+}
+
+function clearAdminVerificationCacheForTests() {
+  adminVerificationCache.clear();
+}
+
+function invalidateAdminVerificationCache(uid) {
+  adminVerificationCache.delete(uid);
+}
+
 /**
- * Admin-only middleware
+ * Admin-only middleware — JWT userType plus Firestore proof (fail closed on read errors).
  */
-const requireAdmin = requireRole(['admin']);
+const requireAdmin = async (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({
+      success: false,
+      error: {
+        code: 'UNAUTHORIZED',
+        message: 'Authentication required'
+      },
+      timestamp: new Date().toISOString()
+    });
+  }
+
+  if (req.user.userType !== 'admin') {
+    return res.status(403).json({
+      success: false,
+      error: {
+        code: 'FORBIDDEN',
+        message: 'Access denied',
+        details: 'Admin access required'
+      },
+      timestamp: new Date().toISOString()
+    });
+  }
+
+  const uid = req.user.uid;
+  const cached = getCachedAdminVerification(uid);
+  if (cached) {
+    req.user.role = cached.role;
+    return next();
+  }
+
+  try {
+    const db = getFirestore();
+    const { evaluateAdminAccess } = require('../services/adminLoginService');
+    const { normalizeAdminRole, isAdminRole } = require('../constants/adminRoles');
+
+    const [adminUsersDoc, usersDoc] = await Promise.all([
+      db.collection('adminUsers').doc(uid).get(),
+      db.collection('users').doc(uid).get()
+    ]);
+
+    const access = evaluateAdminAccess({
+      customClaims: {},
+      adminUsersDoc,
+      usersDoc
+    });
+
+    if (!access.allowed || !access.adminUserData) {
+      return res.status(403).json({
+        success: false,
+        error: {
+          code: 'INSUFFICIENT_PRIVILEGES',
+          message: 'This account does not have admin privileges.'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    const adminUserData = access.adminUserData;
+    if (adminUserData.isActive === false
+      || adminUserData.accountStatus === 'inactive'
+      || adminUserData.accountStatus === 'disabled') {
+      return res.status(403).json({
+        success: false,
+        error: {
+          code: 'ADMIN_INACTIVE',
+          message: 'This admin account is disabled'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    const role = normalizeAdminRole(uid, adminUserData.role || req.user.role);
+    if (!isAdminRole(role)) {
+      return res.status(403).json({
+        success: false,
+        error: {
+          code: 'INSUFFICIENT_PRIVILEGES',
+          message: 'This account does not have admin privileges.'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    const hasAdminUsersDoc = adminUsersDoc.exists;
+    const usersData = usersDoc.exists ? usersDoc.data() : null;
+    const hasUsersAdminDoc = Boolean(usersData && usersData.userType === 'admin');
+
+    if (!hasAdminUsersDoc && !hasUsersAdminDoc) {
+      return res.status(403).json({
+        success: false,
+        error: {
+          code: 'INSUFFICIENT_PRIVILEGES',
+          message: 'This account does not have admin privileges.'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    req.user.role = role;
+    setCachedAdminVerification(uid, role);
+    return next();
+  } catch (error) {
+    console.error('❌ [AUTH] Admin verification failed:', error.message);
+    return res.status(503).json({
+      success: false,
+      error: {
+        code: 'ADMIN_CHECK_UNAVAILABLE',
+        message: 'Admin verification is temporarily unavailable'
+      },
+      timestamp: new Date().toISOString()
+    });
+  }
+};
+
+/**
+ * Admin dashboard role gate (super_admin | support).
+ * @param {Array<'super_admin'|'support'>} allowedRoles
+ */
+const requireAdminRole = (allowedRoles) => {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Authentication required'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    if (req.user.userType !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        error: {
+          code: 'FORBIDDEN',
+          message: 'Access denied',
+          details: 'Admin access required'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    const { normalizeAdminRole } = require('../constants/adminRoles');
+    const role = normalizeAdminRole(req.user.uid, req.user.role);
+    req.user.role = role;
+
+    if (!allowedRoles.includes(role)) {
+      return res.status(403).json({
+        success: false,
+        error: {
+          code: 'INSUFFICIENT_ADMIN_ROLE',
+          message: 'Access denied',
+          details: `This resource requires one of: ${allowedRoles.join(', ')}`
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    return next();
+  };
+};
 
 /**
  * Optional authentication middleware
@@ -690,9 +902,12 @@ authMiddleware.getUserData = async (userId) => {
     if (userDoc.exists) {
       const userData = userDoc.data();
       userData.userType = 'admin';
+      const { normalizeAdminRole } = require('../constants/adminRoles');
+      userData.role = normalizeAdminRole(userId, userData.role);
       console.log('✅ [AUTH] Found admin user:', {
         userId,
-        userType: userData.userType
+        userType: userData.userType,
+        role: userData.role
       });
       return userData;
     }
@@ -721,7 +936,12 @@ module.exports = {
   requireCustomer,
   requireDriver,
   requireAdmin,
+  requireAdminRole,
   optionalAuth,
   requireOwnership,
-  userRateLimit
+  userRateLimit,
+  clearAdminVerificationCacheForTests,
+  invalidateAdminVerificationCache,
+  setCachedAdminVerification,
+  getCachedAdminVerification
 };

@@ -14,10 +14,12 @@
 
 const { getFirestore } = require('./firebase');
 const { GeoPoint, FieldValue } = require('firebase-admin/firestore');
-const axios = require('axios');
 const serviceAreaValidation = require('./serviceAreaValidation');
 const walletService = require('./walletService');
 const displayIdService = require('./displayIdService');
+const { isPoolEnabled, allocateInTransaction } = require('./orderNumberPool');
+const { withParcelSource } = require('./parcelSourceFilter');
+const { roundMoney } = require('../utils/money');
 
 /**
  * Booking Service for EPickup delivery platform
@@ -53,9 +55,9 @@ class BookingService {
       // ✅ CRITICAL FIX: Check for existing active bookings (exclude delivered/completed)
       // ✅ Use shared constants for consistency
       const { ACTIVE_BOOKING_STATUSES } = require('../constants/bookingStatuses');
-      const existingActiveBooking = await this.db.collection('bookings')
+      const existingActiveBooking = await withParcelSource(this.db.collection('bookings')
         .where('customerId', '==', customerId)
-        .where('status', 'in', ACTIVE_BOOKING_STATUSES)
+        .where('status', 'in', ACTIVE_BOOKING_STATUSES))
         .limit(1)
         .get();
 
@@ -94,14 +96,24 @@ class BookingService {
 
       // ✅ Generate unique 5-digit display ID (Counter-Hybrid Randomization)
       // This is done BEFORE the transaction to atomically increment counter
-      const bookingTimestamp = new Date().getTime();
-      const displayId = await displayIdService.generateDisplayId(bookingTimestamp, customerId);
-      console.log(`✅ Generated displayId ${displayIdService.formatDisplayId(displayId)} for customer ${customerId}`);
+      const poolOn = isPoolEnabled();
+      let displayId;
+      if (!poolOn) {
+        const bookingTimestamp = new Date().getTime();
+        displayId = await displayIdService.generateDisplayId(bookingTimestamp, customerId);
+        console.log(`✅ Generated displayId ${displayIdService.formatDisplayId(displayId)} for customer ${customerId}`);
+      }
 
       // Use atomic transaction for booking creation
       const result = await this.db.runTransaction(async (transaction) => {
         const bookingId = this.db.collection('bookings').doc().id;
         const bookingRef = this.db.collection('bookings').doc(bookingId);
+        if (poolOn) {
+          displayId = await allocateInTransaction(transaction, this.db, {
+            kind: 'parcel',
+            refId: bookingId
+          });
+        }
         
         // ✅ CRITICAL FIX: Ensure specialInstructions is preserved in package object
         const packageData = {
@@ -127,6 +139,7 @@ class BookingService {
           vehicle,
           paymentMethod,
           status: 'pending', // Initial status - waiting for driver acceptance
+          sourceType: 'parcel',
           pricing,
           fare,
           distance: {
@@ -275,18 +288,18 @@ class BookingService {
         const walletDoc = await transaction.get(this.db.collection('driverPointsWallets').doc(driverId));
         let walletBalance = 0;
         if (walletDoc.exists) {
-          walletBalance = walletDoc.data().pointsBalance || 0;
+          walletBalance = roundMoney(walletDoc.data().pointsBalance || 0);
         }
 
         // ✅ DYNAMIC COMMISSION CHECK: Calculate commission for THIS SPECIFIC TRIP
         const tripDistance = booking.distance?.value || booking.distance?.total || 0;
         const fareCalculationService = require('../services/fareCalculationService');
         const fareBreakdown = fareCalculationService.calculateFareWithTieredPricing(tripDistance);
-        const estimatedCommission = fareBreakdown.commission;
+        const estimatedCommission = roundMoney(fareBreakdown.commission);
 
         // Check if driver has enough wallet balance for this trip's commission
         if (walletBalance < estimatedCommission) {
-          const shortfall = estimatedCommission - walletBalance;
+          const shortfall = roundMoney(estimatedCommission - walletBalance);
           throw new Error(JSON.stringify({
             code: 'INSUFFICIENT_WALLET',
             message: 'Insufficient wallet for this trip',
@@ -455,6 +468,7 @@ class BookingService {
         customerId,
         driverId: null,
         status: 'pending',
+        sourceType: 'parcel',
         
         pickup: {
           name: pickup.name,
@@ -616,28 +630,17 @@ class BookingService {
    * @returns {number} Distance in kilometers
    */
   async calculateDistance(origin, destination) {
-    try {
-      if (!this.googleMapsApiKey) {
-        // Fallback to Haversine formula if no API key
-        return this.calculateHaversineDistance(origin, destination);
+    const fareCalculationService = require('./fareCalculationService');
+    return fareCalculationService.getDistanceFromGoogleMaps(
+      {
+        lat: origin.latitude,
+        lng: origin.longitude
+      },
+      {
+        lat: destination.latitude,
+        lng: destination.longitude
       }
-
-      const url = `https://maps.googleapis.com/maps/api/distancematrix/json?origins=${origin.latitude},${origin.longitude}&destinations=${destination.latitude},${destination.longitude}&key=${this.googleMapsApiKey}&units=metric`;
-      
-      const response = await axios.get(url);
-      
-      if (response.data.status === 'OK' && response.data.rows[0].elements[0].status === 'OK') {
-        const distanceText = response.data.rows[0].elements[0].distance.text;
-        return parseFloat(distanceText.replace(' km', ''));
-      }
-      
-      // Fallback to Haversine if API fails
-      return this.calculateHaversineDistance(origin, destination);
-      
-    } catch (error) {
-      console.warn('Google Maps API failed, using Haversine formula:', error.message);
-      return this.calculateHaversineDistance(origin, destination);
-    }
+    );
   }
 
   /**
@@ -941,12 +944,12 @@ class BookingService {
             if (exactDistanceKm > 0) {
               fareBreakdown = fareCalculationService.calculateFare(exactDistanceKm);
               roundedDistanceKm = fareBreakdown.roundedDistanceKm; // Rounded distance (e.g., 8.4km → 9km)
-              commissionAmount = fareBreakdown.commission; // Commission based on rounded distance (e.g., 9km × ₹2 = ₹18)
+              commissionAmount = roundMoney(fareBreakdown.commission); // Commission based on rounded distance (e.g., 9km × ₹2 = ₹18)
             } else {
               // ✅ CRITICAL FIX: Even if distance is 0, use fareCalculationService for minimum commission
               fareBreakdown = fareCalculationService.calculateFare(0.5); // 0.5km rounds to 1km
               roundedDistanceKm = fareBreakdown.roundedDistanceKm; // Will be 1km
-              commissionAmount = fareBreakdown.commission; // Will be ₹1.15 (1km × ₹1.15/km)
+              commissionAmount = roundMoney(fareBreakdown.commission); // Will be ₹1.15 (1km × ₹1.15/km)
             }
             
             console.log(`💰 [BOOKING_SERVICE] Deducting commission for trip ${bookingId}:`, {
@@ -1040,11 +1043,11 @@ class BookingService {
             if (exactDistanceKm > 0) {
               fareBreakdown = fareCalculationService.calculateFare(exactDistanceKm);
               roundedDistanceKm = fareBreakdown.roundedDistanceKm;
-              commissionAmount = fareBreakdown.commission;
+              commissionAmount = roundMoney(fareBreakdown.commission);
             } else {
               fareBreakdown = fareCalculationService.calculateFare(0.5);
               roundedDistanceKm = fareBreakdown.roundedDistanceKm;
-              commissionAmount = fareBreakdown.commission;
+              commissionAmount = roundMoney(fareBreakdown.commission);
             }
 
             console.log(`💰 [BOOKING_SERVICE] Deducting commission for trip ${bookingId}:`, {
@@ -1126,6 +1129,15 @@ class BookingService {
     }
 
     await bookingRef.update(updateData);
+
+      if (status === 'cancelled') {
+        const { releaseBookingTrackingResources } = require('./releaseBookingTrackingResources');
+        await releaseBookingTrackingResources({
+          bookingId,
+          driverId: bookingDoc.data().driverId || null,
+          db: this.db
+        });
+      }
 
       // Update trip tracking
       await this.db.collection('tripTracking').doc(bookingId).update({

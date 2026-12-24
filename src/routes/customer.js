@@ -1,9 +1,66 @@
 const express = require('express');
 const router = express.Router();
-const { getFirestore } = require('firebase-admin/firestore');
-const { authenticateToken } = require('../middleware/auth');
+const { getFirestore, Timestamp } = require('firebase-admin/firestore');
+const { authenticateToken, userRateLimit } = require('../middleware/auth');
 const { body, validationResult } = require('express-validator');
 const { trackingDataLimiter } = require('../middleware/rateLimit'); // ✅ Add rate limiting for booking details
+const { sanitizeParcelBookingInput } = require('../validators/parcelBookingInput');
+const {
+  QUOTE_TTL_MS,
+  FareQuoteTransactionError,
+  validateQuoteForBooking,
+  quoteFailureBody,
+  parseFareQuoteRequest,
+  fareFieldsFromCalculation
+} = require('../services/fareQuoteService');
+const { lookupCustomerBookingByIdempotencyKey } = require('../services/bookingIdempotencyLookup');
+const { decideParcelLock, presentLockedBooking } = require('../services/customerParcelLock');
+const { customerCancelRefusal, activeCancelHttp } = require('../constants/bookingStatuses');
+const { withParcelSource, marketplaceBookingRejection } = require('../services/parcelSourceFilter');
+const {
+  listCustomerParcelBookings,
+  presentCustomerParcelBookingHistory
+} = require('../services/customerParcelBookingHistory');
+const {
+  parseCustomerAddressBody,
+  applySingleDefault,
+  addressLimitExceeded,
+  invalidateCustomerAddressCache
+} = require('../validators/customerAddress');
+
+function sendMarketplaceRejection(res, bookingData, bookingId, route, customerId) {
+  const rejection = marketplaceBookingRejection(bookingData, { bookingId, route, customerId });
+  if (!rejection) {
+    return false;
+  }
+  res.status(rejection.status).json(rejection.body);
+  return true;
+}
+
+function parcelBookingFailureBody(result) {
+  if (result.errors.some((entry) => entry.code === 'MISSING_REQUIRED')) {
+    return {
+      error: 'Missing required booking fields',
+      details: 'pickup, dropoff, and package are required'
+    };
+  }
+  if (result.errors.some((entry) => entry.code === 'INVALID_PICKUP_COORDINATES')) {
+    return {
+      error: 'Invalid pickup coordinates',
+      details: 'Pickup location coordinates are required'
+    };
+  }
+  if (result.errors.some((entry) => entry.code === 'INVALID_DROPOFF_COORDINATES')) {
+    return {
+      error: 'Invalid dropoff coordinates',
+      details: 'Dropoff location coordinates are required'
+    };
+  }
+  return {
+    error: 'Validation failed',
+    details: result.errors.map((entry) => entry.message).join('; ')
+  };
+}
 
 /**
  * @route GET /api/customer/profile
@@ -266,129 +323,31 @@ router.get('/bookings', authenticateToken, async (req, res) => {
     const { uid: userId } = req.user;
     const { status, limit = 20, offset = 0 } = req.query;
     const db = getFirestore();
-    
-    const limitNum = parseInt(limit) || 20;
-    const offsetNum = parseInt(offset) || 0;
-    
+
+    const limitNum = parseInt(limit, 10) || 20;
+    const offsetNum = parseInt(offset, 10) || 0;
+
     console.log(`📋 Getting bookings for customer: ${userId}`, { status, limit: limitNum, offset: offsetNum });
-    
-    // ✅ FIXED: When no status is specified (order history), fetch completed/delivered/cancelled orders
-    // Use Firestore's 'in' operator for efficient querying with proper index
-    if (!status) {
-      // Order history: fetch all completed, delivered, and cancelled bookings
-      const completedStatuses = ['delivered', 'completed', 'cancelled', 'customer_cancelled', 'driver_cancelled'];
-      
-      // ✅ FIXED: Fetch all bookings for customer, then filter client-side
-      // This is more reliable and works with the customerId + createdAt index
-      // Fetch enough records to account for filtering (3x limit)
-      const fetchLimit = Math.max(limitNum * 3, 50);
-      
-      const query = db.collection('bookings')
-        .where('customerId', '==', userId)
-        .orderBy('createdAt', 'desc')
-        .limit(fetchLimit);
-      
-      const snapshot = await query.get();
-      const allBookings = [];
-      
-      snapshot.forEach(doc => {
-        const data = doc.data();
-        allBookings.push({
-          id: doc.id,
-          ...data,
-          createdAt: data.createdAt?.toDate?.() || data.createdAt,
-          updatedAt: data.updatedAt?.toDate?.() || data.updatedAt,
-          completedAt: data.completedAt?.toDate?.() || data.completedAt || 
-                       data.deliveredAt?.toDate?.() || data.deliveredAt || 
-                       data.cancelledAt?.toDate?.() || data.cancelledAt ||
-                       data.updatedAt?.toDate?.() || data.updatedAt
-        });
-      });
-      
-      // ✅ FIXED: Filter for completed/delivered/cancelled orders only
-      const filteredBookings = allBookings.filter(b => {
-        const bookingStatus = (b.status || '').toLowerCase();
-        return completedStatuses.some(status => bookingStatus === status.toLowerCase());
-      });
-      
-      // ✅ FIXED: Sort by completion date (most recent first)
-      filteredBookings.sort((a, b) => {
-        const dateA = a.completedAt ? new Date(a.completedAt).getTime() : new Date(a.createdAt).getTime();
-        const dateB = b.completedAt ? new Date(b.completedAt).getTime() : new Date(b.createdAt).getTime();
-        return dateB - dateA;
-      });
-      
-      // ✅ FIXED: Apply pagination after filtering
-      const totalCount = filteredBookings.length;
-      const paginatedBookings = filteredBookings.slice(offsetNum, offsetNum + limitNum);
-      
-      console.log(`✅ Retrieved ${paginatedBookings.length} bookings for customer: ${userId}`, {
-        statuses: [...new Set(paginatedBookings.map(b => b.status))],
-        totalFetched: allBookings.length,
-        totalFiltered: totalCount,
-        totalReturned: paginatedBookings.length,
-        offset: offsetNum,
-        limit: limitNum
-      });
-      
-      return res.json({
-        success: true,
-        data: paginatedBookings,
-        pagination: {
-          limit: limitNum,
-          offset: offsetNum,
-          total: totalCount,
-          hasMore: (offsetNum + paginatedBookings.length) < totalCount
-        }
-      });
-    }
-    
-    // ✅ FIXED: Handle specific status queries (for backward compatibility)
-    const query = db.collection('bookings')
-      .where('customerId', '==', userId)
-      .where('status', '==', status)
-      .orderBy('createdAt', 'desc');
-    
-    // ✅ FIXED: Use cursor-based pagination instead of offset for better performance
-    // For now, use limit + offset but with proper error handling
-    const snapshot = await query.limit(limitNum + offsetNum).get();
-    
-    const allBookings = [];
-    snapshot.forEach(doc => {
-      const data = doc.data();
-      allBookings.push({
-        id: doc.id,
-        ...data,
-        createdAt: data.createdAt?.toDate?.() || data.createdAt,
-        updatedAt: data.updatedAt?.toDate?.() || data.updatedAt,
-        completedAt: data.completedAt?.toDate?.() || data.completedAt || 
-                     data.deliveredAt?.toDate?.() || data.deliveredAt || 
-                     data.updatedAt?.toDate?.() || data.updatedAt
-      });
+
+    const { data, pagination } = await listCustomerParcelBookings(db, userId, {
+      status,
+      limit: limitNum,
+      offset: offsetNum
     });
-    
-    // Apply offset manually after fetching
-    const paginatedBookings = allBookings.slice(offsetNum, offsetNum + limitNum);
-    
-    console.log(`✅ Retrieved ${paginatedBookings.length} bookings for customer: ${userId}`, {
-      status: status,
-      totalFetched: allBookings.length,
-      totalReturned: paginatedBookings.length,
+    const presented = data.map((row) => presentCustomerParcelBookingHistory(row));
+
+    console.log(`✅ Retrieved ${presented.length} bookings for customer: ${userId}`, {
+      status: status || 'history',
+      totalReturned: presented.length,
       offset: offsetNum,
       limit: limitNum
     });
-    
-    res.json({
+
+    return res.json({
       success: true,
-      data: paginatedBookings,
-      pagination: {
-        limit: limitNum,
-        offset: offsetNum,
-        total: allBookings.length,
-        hasMore: (offsetNum + paginatedBookings.length) < allBookings.length
-      }
+      data: presented,
+      pagination
     });
-    
   } catch (error) {
     console.error('❌ Error getting customer bookings:', error);
     
@@ -449,6 +408,10 @@ router.get('/bookings/:id', authenticateToken, trackingDataLimiter, async (req, 
         error: 'Access denied',
         details: 'You can only access your own bookings'
       });
+    }
+
+    if (sendMarketplaceRejection(res, bookingData, bookingId, 'GET /api/customer/bookings/:id', userId)) {
+      return;
     }
     
     // ✅ CRITICAL FIX: Populate driver information if driverId exists
@@ -557,9 +520,9 @@ router.get('/active-booking', authenticateToken, async (req, res) => {
     // ✅ CRITICAL FIX: Only consider bookings with assigned drivers as "active"
     // ✅ Use shared constants for consistency (includes money_collection and delivered for payment flow)
     const { ACTIVE_BOOKING_WITH_DRIVER_STATUSES } = require('../constants/bookingStatuses');
-    const activeBookingsQuery = db.collection('bookings')
+    const activeBookingsQuery = withParcelSource(db.collection('bookings')
       .where('customerId', '==', userId)
-      .where('status', 'in', ACTIVE_BOOKING_WITH_DRIVER_STATUSES)
+      .where('status', 'in', ACTIVE_BOOKING_WITH_DRIVER_STATUSES))
       .orderBy('createdAt', 'desc')
       .limit(1);
     
@@ -614,9 +577,9 @@ router.get('/pending-booking', authenticateToken, async (req, res) => {
     
     // ✅ Use shared constants for consistency
     const { PENDING_BOOKING_STATUSES } = require('../constants/bookingStatuses');
-    const pendingBookingsQuery = db.collection('bookings')
+    const pendingBookingsQuery = withParcelSource(db.collection('bookings')
       .where('customerId', '==', userId)
-      .where('status', 'in', PENDING_BOOKING_STATUSES)
+      .where('status', 'in', PENDING_BOOKING_STATUSES))
       .orderBy('createdAt', 'desc')
       .limit(1);
     
@@ -657,6 +620,113 @@ router.get('/pending-booking', authenticateToken, async (req, res) => {
   }
 });
 
+function quoteLatLng(side) {
+  return {
+    latitude: side.coordinates.latitude,
+    longitude: side.coordinates.longitude
+  };
+}
+
+async function readQuoteForBooking(db, quoteId, customerId, bookingData, now) {
+  const quoteSnap = await db.collection('fareQuotes').doc(quoteId).get();
+  if (!quoteSnap.exists) {
+    return {
+      result: { ok: false, status: 400, code: 'FARE_QUOTE_INVALID', reason: 'missing' }
+    };
+  }
+  const quote = quoteSnap.data() || {};
+  let storedBooking = null;
+  if (quote.status === 'used' && quote.usedByBookingId) {
+    const bookingSnap = await db.collection('bookings').doc(quote.usedByBookingId).get();
+    if (bookingSnap.exists) {
+      const data = bookingSnap.data() || {};
+      storedBooking = { id: bookingSnap.id, ...data };
+      quote.usedByIdempotencyKey = typeof data.idempotencyKey === 'string' && data.idempotencyKey.length > 0
+        ? data.idempotencyKey
+        : null;
+    } else {
+      quote.usedByIdempotencyKey = null;
+    }
+  }
+  const result = validateQuoteForBooking(quote, {
+    customerId,
+    pickup: quoteLatLng(bookingData.pickup),
+    dropoff: quoteLatLng(bookingData.dropoff),
+    idempotencyKey: bookingData.idempotencyKey,
+    now
+  });
+  return { result, quote, storedBooking };
+}
+
+/**
+ * @route POST /api/customer/fare-quotes
+ * @desc Lock a delivery price for 15 minutes
+ * @access Private (Customer only)
+ */
+router.post('/fare-quotes', authenticateToken, userRateLimit(30, 5 * 60 * 1000), async (req, res) => {
+  try {
+    const parsed = parseFareQuoteRequest(req.body);
+    if (!parsed.ok) {
+      return res.status(400).json({
+        success: false,
+        error: 'Validation failed',
+        details: parsed.details
+      });
+    }
+
+    const fareCalculationService = require('../services/fareCalculationService');
+    let distanceAndFare;
+    try {
+      distanceAndFare = await fareCalculationService.calculateDistanceAndFare(
+        { lat: parsed.data.pickup.latitude, lng: parsed.data.pickup.longitude },
+        { lat: parsed.data.dropoff.latitude, lng: parsed.data.dropoff.longitude }
+      );
+    } catch (error) {
+      if (fareCalculationService.isFareUnavailableError(error)) {
+        return res.status(503).json(fareCalculationService.fareUnavailableBody());
+      }
+      throw error;
+    }
+
+    const nowMs = Date.now();
+    const expiresAt = Timestamp.fromMillis(nowMs + QUOTE_TTL_MS);
+    const quoteRef = getFirestore().collection('fareQuotes').doc();
+    await quoteRef.set({
+      customerId: req.user.uid,
+      pickup: parsed.data.pickup,
+      dropoff: parsed.data.dropoff,
+      weight: parsed.data.weight,
+      vehicleType: parsed.data.vehicleType,
+      distanceKm: distanceAndFare.distanceKm,
+      fare: distanceAndFare.fare,
+      status: 'active',
+      createdAt: Timestamp.fromMillis(nowMs),
+      expiresAt,
+      usedByBookingId: null,
+      usedByIdempotencyKey: null,
+      usedAt: null
+    });
+
+    return res.status(201).json({
+      success: true,
+      data: {
+        quoteId: quoteRef.id,
+        totalFare: distanceAndFare.fare.totalFare,
+        distanceKm: distanceAndFare.distanceKm,
+        currency: 'INR',
+        expiresAt: expiresAt.toDate().toISOString()
+      }
+    });
+  } catch (error) {
+    console.error('❌ Error creating fare quote:', error);
+    return res.status(500).json({
+      success: false,
+      error: 'Failed to create fare quote',
+      details: error.message
+    });
+  }
+});
+
 /**
  * @route POST /api/customer/bookings
  * @desc Create new booking
@@ -665,106 +735,135 @@ router.get('/pending-booking', authenticateToken, async (req, res) => {
 router.post('/bookings', authenticateToken, async (req, res) => {
   try {
     const { uid: userId } = req.user;
-    const bookingData = req.body;
+    const parsedBooking = sanitizeParcelBookingInput(req.body);
+    const bookingData = parsedBooking.data;
     const db = getFirestore();
     
     console.log(`📝 Creating booking for customer: ${userId}`);
-    
-    // Validate required booking fields
-    if (!bookingData.pickup || !bookingData.dropoff || !bookingData.package) {
-      console.error('❌ Missing required booking fields:', {
-        hasPickup: !!bookingData.pickup,
-        hasDropoff: !!bookingData.dropoff,
-        hasPackage: !!bookingData.package,
-        bookingData: bookingData
-      });
+
+    if (!parsedBooking.ok) {
+      const failure = parcelBookingFailureBody(parsedBooking);
+      if (failure.error === 'Missing required booking fields') {
+        console.error('❌ Missing required booking fields:', {
+          hasPickup: !!req.body?.pickup,
+          hasDropoff: !!req.body?.dropoff,
+          hasPackage: !!req.body?.package,
+          bookingData: req.body
+        });
+      } else if (failure.error === 'Invalid pickup coordinates') {
+        console.error('❌ Invalid pickup coordinates:', req.body?.pickup);
+      } else if (failure.error === 'Invalid dropoff coordinates') {
+        console.error('❌ Invalid dropoff coordinates:', req.body?.dropoff);
+      }
       return res.status(400).json({
         success: false,
-        error: 'Missing required booking fields',
-        details: 'pickup, dropoff, and package are required'
+        error: failure.error,
+        details: failure.details
+      });
+    }
+
+    if (parsedBooking.droppedKeys.length > 0) {
+      console.warn('⚠️ [PARCEL_BOOKING] Dropped request keys', {
+        customerId: userId,
+        droppedKeys: parsedBooking.droppedKeys
+      });
+    }
+    if (parsedBooking.stringCoordinates.length > 0) {
+      console.warn('⚠️ [PARCEL_BOOKING] Coordinate sent as numeric string', {
+        customerId: userId,
+        coordinates: parsedBooking.stringCoordinates
+      });
+    }
+
+    const existingBooking = await lookupCustomerBookingByIdempotencyKey(
+      db,
+      userId,
+      bookingData.idempotencyKey
+    );
+    if (existingBooking.found) {
+      return res.status(200).json({
+        success: true,
+        message: 'Booking already created',
+        data: { booking: existingBooking.booking }
       });
     }
     
-    // Validate pickup coordinates
-    if (!bookingData.pickup.coordinates || !bookingData.pickup.coordinates.latitude || !bookingData.pickup.coordinates.longitude) {
-      console.error('❌ Invalid pickup coordinates:', bookingData.pickup);
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid pickup coordinates',
-        details: 'Pickup location coordinates are required'
-      });
-    }
-    
-    // Validate dropoff coordinates
-    if (!bookingData.dropoff.coordinates || !bookingData.dropoff.coordinates.latitude || !bookingData.dropoff.coordinates.longitude) {
-      console.error('❌ Invalid dropoff coordinates:', bookingData.dropoff);
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid dropoff coordinates',
-        details: 'Dropoff location coordinates are required'
-      });
-    }
-    
-    // Calculate fare using the dedicated fare calculation service
     const fareCalculationService = require('../services/fareCalculationService');
     
     let fareDetails;
     let distance;
     
-    try {
-      // Calculate distance and fare using the proper service
-      const pickupCoords = {
-        lat: bookingData.pickup.coordinates.latitude,
-        lng: bookingData.pickup.coordinates.longitude
-      };
-      const dropoffCoords = {
-        lat: bookingData.dropoff.coordinates.latitude,
-        lng: bookingData.dropoff.coordinates.longitude
-      };
-      
-      console.log('📍 Calculating fare for coordinates:', { pickupCoords, dropoffCoords });
-      
-      const distanceAndFare = await fareCalculationService.calculateDistanceAndFare(pickupCoords, dropoffCoords);
-      fareDetails = distanceAndFare.fare;
-      distance = distanceAndFare.distanceKm;
-      
-      console.log(`💰 Calculated fare for booking: ₹${fareDetails.baseFare} (${distance}km)`);
-    } catch (error) {
-      console.error('❌ Error calculating fare, using fallback:', error);
-      // Fallback to basic calculation if service fails
-      distance = 5; // Default distance
-      fareDetails = fareCalculationService.calculateFare(distance);
-      console.log(`💰 Using fallback fare: ₹${fareDetails.baseFare} (${distance}km)`);
+    if (!bookingData.fareQuoteId) {
+      try {
+        const pickupCoords = {
+          lat: bookingData.pickup.coordinates.latitude,
+          lng: bookingData.pickup.coordinates.longitude
+        };
+        const dropoffCoords = {
+          lat: bookingData.dropoff.coordinates.latitude,
+          lng: bookingData.dropoff.coordinates.longitude
+        };
+        
+        console.log('📍 Calculating fare for coordinates:', { pickupCoords, dropoffCoords });
+        
+        const distanceAndFare = await fareCalculationService.calculateDistanceAndFare(pickupCoords, dropoffCoords);
+        fareDetails = distanceAndFare.fare;
+        distance = distanceAndFare.distanceKm;
+        
+        console.log(`💰 Calculated fare for booking: ₹${fareDetails.baseFare} (${distance}km)`);
+      } catch (error) {
+        if (fareCalculationService.isFareUnavailableError(error)) {
+          console.error('❌ Fare unavailable, booking not created:', error.message);
+          return res.status(503).json(fareCalculationService.fareUnavailableBody());
+        }
+        throw error;
+      }
+    } else {
+      const prepared = await readQuoteForBooking(
+        db,
+        bookingData.fareQuoteId,
+        userId,
+        bookingData,
+        Date.now()
+      );
+      if (prepared.result.reuse) {
+        if (!prepared.storedBooking) {
+          const failure = quoteFailureBody({
+            ok: false,
+            status: 400,
+            code: 'FARE_QUOTE_INVALID',
+            reason: 'already_used'
+          });
+          return res.status(failure.status).json(failure.body);
+        }
+        const stored = prepared.storedBooking;
+        return res.status(200).json({
+          success: true,
+          message: 'Booking already created',
+          data: {
+            booking: {
+              ...stored,
+              createdAt: stored.createdAt?.toDate ? stored.createdAt.toDate() : (stored.createdAt || new Date()),
+              updatedAt: stored.updatedAt?.toDate ? stored.updatedAt.toDate() : (stored.updatedAt || new Date())
+            }
+          }
+        });
+      }
+      if (!prepared.result.ok) {
+        const failure = quoteFailureBody(prepared.result);
+        return res.status(failure.status).json(failure.body);
+      }
+      fareDetails = prepared.quote.fare;
+      distance = prepared.quote.distanceKm;
     }
     
-    // Add customer ID and fare information to booking data
     const newBooking = {
       ...bookingData,
       customerId: userId,
       status: 'pending',
       paymentStatus: 'pending',
-      fare: {
-        baseFare: fareDetails.baseFare,
-        distanceFare: fareDetails.baseFare, // Simple fare: distance charge only, no minimum fare
-        totalFare: fareDetails.totalFare,
-        currency: 'INR',
-        commission: fareDetails.commission,
-        driverNet: fareDetails.driverEarnings,
-        companyRevenue: fareDetails.commission
-      },
-      pricing: {
-        baseFare: fareDetails.baseFare,
-        distanceFare: fareDetails.baseFare, // Simple fare: distance charge only, no minimum fare
-        totalFare: fareDetails.totalFare,
-        currency: 'INR',
-        commission: fareDetails.commission,
-        driverNet: fareDetails.driverEarnings,
-        companyRevenue: fareDetails.commission
-      },
-      distance: distance,
-      exactDistance: fareDetails.exactDistanceKm,
-      roundedDistance: fareDetails.roundedDistanceKm || Math.ceil(distance || 0), // ✅ DEFENSIVE: Fallback if missing
-      fareBreakdown: fareDetails.breakdown,
+      sourceType: 'parcel',
+      ...fareFieldsFromCalculation(fareDetails, distance),
       createdAt: new Date(),
       updatedAt: new Date()
     };
@@ -793,13 +892,17 @@ router.post('/bookings', authenticateToken, async (req, res) => {
       });
     }
 
-    // ✅ NEW: Generate unique 5-digit display ID (Counter-Hybrid Randomization)
+    const reservedBookingRef = db.collection('bookings').doc();
+    const { isPoolEnabled, allocateInTransaction, PoolNoFreeNumberError } = require('../services/orderNumberPool');
+    const poolOn = isPoolEnabled();
     try {
-      const displayIdService = require('../services/displayIdService');
-      const bookingTimestamp = new Date().getTime();
-      const displayId = await displayIdService.generateDisplayId(bookingTimestamp, userId);
-      newBooking.displayId = displayId;  // Add displayId to booking
-      console.log(`✅ Generated displayId ${displayIdService.formatDisplayId(displayId)} for customer booking`);
+      if (!poolOn) {
+        const displayIdService = require('../services/displayIdService');
+        const bookingTimestamp = new Date().getTime();
+        const displayId = await displayIdService.generateDisplayId(bookingTimestamp, userId);
+        newBooking.displayId = displayId;
+        console.log(`✅ Generated displayId ${displayIdService.formatDisplayId(displayId)} for customer booking`);
+      }
     } catch (displayIdError) {
       console.error('❌ Error generating display ID:', displayIdError);
       return res.status(500).json({
@@ -809,10 +912,96 @@ router.post('/bookings', authenticateToken, async (req, res) => {
       });
     }
 
-    // Create booking in Firestore
     try {
-      const bookingRef = await db.collection('bookings').add(newBooking);
-      const bookingId = bookingRef.id;
+      const outcome = await db.runTransaction(async (transaction) => {
+        const lockRef = db.collection('customerParcelLocks').doc(userId);
+        const lockSnap = await transaction.get(lockRef);
+        const lock = lockSnap.exists ? (lockSnap.data() || {}) : null;
+        let lockedBooking = null;
+        if (lock && lock.bookingId) {
+          const lockedSnap = await transaction.get(db.collection('bookings').doc(lock.bookingId));
+          if (lockedSnap.exists) {
+            lockedBooking = { id: lockedSnap.id, ...(lockedSnap.data() || {}) };
+          }
+        }
+        const decision = decideParcelLock({
+          lock,
+          booking: lockedBooking,
+          requestKey: bookingData.idempotencyKey
+        });
+        if (decision.action === 'reuse') {
+          return { action: 'reuse', booking: presentLockedBooking(lockedBooking) };
+        }
+        if (decision.action === 'conflict') {
+          return { action: 'conflict', booking: lockedBooking };
+        }
+
+        let quoteRef = null;
+        if (bookingData.fareQuoteId) {
+          quoteRef = db.collection('fareQuotes').doc(bookingData.fareQuoteId);
+          const quoteSnap = await transaction.get(quoteRef);
+          const quote = quoteSnap.exists ? (quoteSnap.data() || {}) : null;
+          const verdict = validateQuoteForBooking(quote, {
+            customerId: userId,
+            pickup: quoteLatLng(bookingData.pickup),
+            dropoff: quoteLatLng(bookingData.dropoff),
+            idempotencyKey: bookingData.idempotencyKey,
+            now: Date.now()
+          });
+          if (!verdict.ok || verdict.reuse) {
+            throw new FareQuoteTransactionError(verdict.reuse
+              ? { ok: false, status: 400, code: 'FARE_QUOTE_INVALID', reason: 'already_used' }
+              : verdict);
+          }
+        }
+        if (poolOn) {
+          newBooking.displayId = await allocateInTransaction(transaction, db, {
+            kind: 'parcel',
+            refId: reservedBookingRef.id
+          });
+        }
+        transaction.set(reservedBookingRef, newBooking);
+        if (quoteRef) {
+          transaction.update(quoteRef, {
+            status: 'used',
+            usedByBookingId: reservedBookingRef.id,
+            usedByIdempotencyKey: bookingData.idempotencyKey || null,
+            usedAt: Timestamp.now()
+          });
+        }
+        transaction.set(lockRef, {
+          bookingId: reservedBookingRef.id,
+          idempotencyKey: bookingData.idempotencyKey || null,
+          createdAt: Timestamp.now()
+        });
+        return { action: 'created', bookingId: reservedBookingRef.id };
+      });
+
+      if (outcome.action === 'reuse') {
+        return res.status(200).json({
+          success: true,
+          message: 'Booking already created',
+          data: { booking: outcome.booking }
+        });
+      }
+      if (outcome.action === 'conflict') {
+        const existing = outcome.booking || {};
+        return res.status(409).json({
+          success: false,
+          error: {
+            code: 'CUSTOMER_ACTIVE_BOOKING_EXISTS',
+            message: 'You already have an active booking. Please complete or cancel it before creating a new one.',
+            details: {
+              existingBookingId: existing.id,
+              status: existing.status,
+              createdAt: existing.createdAt
+            }
+          },
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      const bookingId = outcome.bookingId;
       const createdBooking = { id: bookingId, ...newBooking };
 
       console.log(`✅ Created booking ${bookingId} for customer: ${userId}`);
@@ -834,7 +1023,7 @@ router.post('/bookings', authenticateToken, async (req, res) => {
         }
       });
 
-      res.json({
+      const successBody = {
         success: true,
         data: {
           booking: {
@@ -844,8 +1033,23 @@ router.post('/bookings', authenticateToken, async (req, res) => {
           }
         },
         message: 'Booking created successfully'
-      });
+      };
+      if (bookingData.fareQuoteId) {
+        return res.status(201).json(successBody);
+      }
+      res.json(successBody);
     } catch (firestoreError) {
+      if (firestoreError instanceof FareQuoteTransactionError) {
+        return res.status(firestoreError.status).json(firestoreError.body);
+      }
+      if (firestoreError instanceof PoolNoFreeNumberError) {
+        console.error('❌ Error generating display ID:', firestoreError);
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to generate booking ID',
+          details: firestoreError.message
+        });
+      }
       console.error('❌ Firestore error creating booking:', firestoreError);
       return res.status(500).json({
         success: false,
@@ -897,28 +1101,91 @@ router.put('/bookings/:bookingId/cancel', authenticateToken, async (req, res) =>
       });
     }
 
-    // ✅ Block cancellation once driver has picked up (order must be returned otherwise)
-    const currentStatus = bookingData.status || '';
-    const nonCancellableStatuses = ['picked_up', 'in_transit', 'at_dropoff', 'delivered', 'completed', 'cancelled'];
-    if (nonCancellableStatuses.includes(currentStatus)) {
-      return res.status(400).json({
-        success: false,
-        error: 'Cannot cancel this booking',
-        code: 'CANCELLATION_NOT_ALLOWED',
-        message: currentStatus === 'cancelled'
-          ? 'This booking is already cancelled.'
-          : 'Cancellation is not allowed once the driver has picked up your order. Please contact support if you have an issue.'
-      });
+    if (sendMarketplaceRejection(res, bookingData, bookingId, 'PUT /api/customer/bookings/:bookingId/cancel', userId)) {
+      return;
     }
 
-    // Update booking status
-    await db.collection('bookings').doc(bookingId).update({
-      status: 'cancelled',
-      cancellationReason: reason,
-      cancelledAt: new Date(),
-      updatedAt: new Date()
-    });
-    
+    const refusal = customerCancelRefusal(bookingData.status);
+    if (refusal) {
+      return res.status(refusal.status).json(refusal.body);
+    }
+
+    const bookingRef = db.collection('bookings').doc(bookingId);
+    const driverId = bookingData.driverId || null;
+
+    try {
+      await db.runTransaction(async (transaction) => {
+        const freshBookingSnap = await transaction.get(bookingRef);
+        if (!freshBookingSnap.exists) {
+          throw new Error('BOOKING_NOT_FOUND');
+        }
+        const freshBooking = freshBookingSnap.data();
+        if (freshBooking.customerId !== userId) {
+          throw new Error('UNAUTHORIZED_CANCEL');
+        }
+        const freshRefusal = customerCancelRefusal(freshBooking.status);
+        if (freshRefusal) {
+          const err = new Error('CANCELLATION_NOT_ALLOWED');
+          err.refusal = freshRefusal;
+          throw err;
+        }
+
+        const assignedDriverId = freshBooking.driverId || driverId;
+        let driverRef = null;
+        let driverSnap = null;
+        if (assignedDriverId) {
+          driverRef = db.collection('users').doc(assignedDriverId);
+          driverSnap = await transaction.get(driverRef);
+        }
+
+        const cancelledAt = new Date();
+        transaction.update(bookingRef, {
+          status: 'cancelled',
+          cancellationReason: reason,
+          cancelledAt,
+          updatedAt: cancelledAt
+        });
+
+        if (driverRef && driverSnap) {
+          const { applyDriverReleaseInTransaction } = require('../services/releaseDriverOnBookingCancel');
+          applyDriverReleaseInTransaction(
+            transaction,
+            driverRef,
+            driverSnap,
+            bookingId
+          );
+        }
+      });
+    } catch (txError) {
+      if (txError.message === 'BOOKING_NOT_FOUND') {
+        return res.status(404).json({ success: false, error: 'Booking not found' });
+      }
+      if (txError.message === 'UNAUTHORIZED_CANCEL') {
+        return res.status(403).json({ success: false, error: 'Unauthorized to cancel this booking' });
+      }
+      if (txError.message === 'CANCELLATION_NOT_ALLOWED' && txError.refusal) {
+        return res.status(txError.refusal.status).json(txError.refusal.body);
+      }
+      throw txError;
+    }
+
+    const { releaseBookingTrackingResources } = require('../services/releaseBookingTrackingResources');
+    await releaseBookingTrackingResources({ bookingId, driverId, db });
+
+    if (driverId) {
+      try {
+        const { notifyAssignedDriverBookingCancelled } = require('../services/marketplace/marketplaceLinkedBookingCancel');
+        await notifyAssignedDriverBookingCancelled({
+          driverId,
+          bookingId,
+          reason: reason || 'Cancelled by customer',
+          cancelledBy: userId
+        });
+      } catch (pushError) {
+        console.error('❌ [CANCEL] Driver cancel push failed:', pushError.message);
+      }
+    }
+
     // ✅ CRITICAL FIX: Emit booking cancelled event via WebSocket
     try {
       const socketService = require('../services/socket');
@@ -964,6 +1231,22 @@ router.put('/bookings/:bookingId/cancel', authenticateToken, async (req, res) =>
     } catch (wsError) {
       console.error('❌ [CANCEL] Error emitting cancellation event via WebSocket:', wsError);
       // Continue - booking is cancelled in DB even if WebSocket fails
+    }
+
+    const offeredDriverIds = Array.isArray(bookingData.notifiedDrivers)
+      ? bookingData.notifiedDrivers
+      : [];
+    if (!driverId && offeredDriverIds.length > 0) {
+      const { notifyOfferedDriversBookingCancelled } = require('../services/notifyOfferedDriversBookingCancelled');
+      void notifyOfferedDriversBookingCancelled(
+        bookingId,
+        offeredDriverIds,
+        reason,
+        userId,
+        { db, skipDriverId: driverId }
+      ).catch((offerNotifyError) => {
+        console.error('⚠️ [CANCEL] Offered driver cancel notify failed:', offerNotifyError?.message);
+      });
     }
     
     console.log(`✅ Cancelled booking ${bookingId} for customer: ${userId}`);
@@ -1060,36 +1343,61 @@ router.get('/addresses', authenticateToken, async (req, res) => {
 router.post('/addresses', authenticateToken, async (req, res) => {
   try {
     const { uid: userId } = req.user;
-    const addressData = req.body;
     const db = getFirestore();
     
     console.log(`📍 Adding address for customer: ${userId}`);
     
-    // Get current addresses
     const customerDoc = await db.collection('users').doc(userId).get();
+    if (!customerDoc.exists) {
+      return res.status(404).json({
+        success: false,
+        error: 'Customer not found'
+      });
+    }
     const customerData = customerDoc.data();
     const addresses = customerData.customer?.addresses || [];
-    
-    // Add new address
+
+    const parsed = parseCustomerAddressBody(req.body, { mode: 'create' });
+    if (!parsed.ok) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: parsed.code,
+          message: parsed.message,
+          field: parsed.field
+        }
+      });
+    }
+
+    if (addressLimitExceeded(addresses)) {
+      return res.status(409).json({
+        success: false,
+        error: {
+          code: 'ADDRESS_LIMIT',
+          message: 'You can save at most 20 addresses'
+        }
+      });
+    }
+
     const newAddress = {
       id: `addr_${Date.now()}`,
-      ...addressData,
+      ...parsed.value,
       createdAt: new Date()
     };
-    
+
     addresses.push(newAddress);
+    const defaultIndex = addresses.length - 1;
+    const updatedAddresses = applySingleDefault(addresses, defaultIndex);
     
-    // Update customer document
     await db.collection('users').doc(userId).update({
-      'customer.addresses': addresses,
+      'customer.addresses': updatedAddresses,
       updatedAt: new Date()
     });
-    
-    // 🚀 BACKEND CACHING: Invalidate cache when addresses are updated
-    const cacheKey = `addresses_${userId}`;
+
+    const savedAddress = updatedAddresses[defaultIndex];
     const cachingService = require('../services/cachingService');
     try {
-      await cachingService.delete(cacheKey, 'memory');
+      await invalidateCustomerAddressCache(userId, cachingService);
       console.log(`🗑️ Invalidated address cache for customer: ${userId}`);
     } catch (cacheError) {
       console.log('⚠️ Cache invalidation failed, but continuing:', cacheError.message);
@@ -1099,7 +1407,7 @@ router.post('/addresses', authenticateToken, async (req, res) => {
     
     res.json({
       success: true,
-      data: newAddress,
+      data: savedAddress,
       message: 'Address added successfully'
     });
     
@@ -1122,17 +1430,20 @@ router.put('/addresses/:addressId', authenticateToken, async (req, res) => {
   try {
     const { uid: userId } = req.user;
     const { addressId } = req.params;
-    const addressData = req.body;
     const db = getFirestore();
     
     console.log(`📍 Updating address ${addressId} for customer: ${userId}`);
     
-    // Get current addresses
     const customerDoc = await db.collection('users').doc(userId).get();
+    if (!customerDoc.exists) {
+      return res.status(404).json({
+        success: false,
+        error: 'Customer not found'
+      });
+    }
     const customerData = customerDoc.data();
     const addresses = customerData.customer?.addresses || [];
     
-    // Find and update address
     const addressIndex = addresses.findIndex(addr => addr.id === addressId);
     
     if (addressIndex === -1) {
@@ -1141,24 +1452,45 @@ router.put('/addresses/:addressId', authenticateToken, async (req, res) => {
         error: 'Address not found'
       });
     }
+
+    const parsed = parseCustomerAddressBody(req.body, { mode: 'update' });
+    if (!parsed.ok) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: parsed.code,
+          message: parsed.message,
+          field: parsed.field
+        }
+      });
+    }
     
     addresses[addressIndex] = {
       ...addresses[addressIndex],
-      ...addressData,
+      ...parsed.value,
       updatedAt: new Date()
     };
+
+    const updatedAddresses = applySingleDefault(addresses, addressIndex);
     
-    // Update customer document
     await db.collection('users').doc(userId).update({
-      'customer.addresses': addresses,
+      'customer.addresses': updatedAddresses,
       updatedAt: new Date()
     });
+
+    const cachingService = require('../services/cachingService');
+    try {
+      await invalidateCustomerAddressCache(userId, cachingService);
+      console.log(`🗑️ Invalidated address cache for customer: ${userId}`);
+    } catch (cacheError) {
+      console.log('⚠️ Cache invalidation failed, but continuing:', cacheError.message);
+    }
     
     console.log(`✅ Updated address ${addressId} for customer: ${userId}`);
     
     res.json({
       success: true,
-      data: addresses[addressIndex],
+      data: updatedAddresses[addressIndex],
       message: 'Address updated successfully'
     });
     
@@ -1563,6 +1895,10 @@ router.get('/tracking/:bookingId', authenticateToken, async (req, res) => {
         error: 'Unauthorized to track this booking'
       });
     }
+
+    if (sendMarketplaceRejection(res, bookingData, bookingId, 'GET /api/customer/tracking/:bookingId', userId)) {
+      return;
+    }
     
     // Get tracking data
     const trackingQuery = await db.collection('tracking')
@@ -1787,15 +2123,17 @@ router.get('/support/tickets', authenticateToken, async (req, res) => {
 router.post('/support/tickets', authenticateToken, async (req, res) => {
   try {
     const { uid: userId } = req.user;
-    const ticketData = req.body;
+    const { pickSupportTicketInput } = require('../services/customerSupportTicketInput');
+    const ticketData = pickSupportTicketInput(req.body);
     const db = getFirestore();
     
     console.log(`🎫 Creating support ticket for customer: ${userId}`);
     
-    // Add customer ID to ticket data
     const newTicket = {
       ...ticketData,
+      userId,
       customerId: userId,
+      userType: 'customer',
       status: 'open',
       createdAt: new Date(),
       updatedAt: new Date()
@@ -2019,6 +2357,10 @@ router.post('/bookings/:id/confirm-payment', authenticateToken, async (req, res)
         error: 'Access denied - this booking does not belong to you'
       });
     }
+
+    if (sendMarketplaceRejection(res, bookingData, bookingId, 'POST /api/customer/bookings/:id/confirm-payment', userId)) {
+      return;
+    }
     
     // Verify booking is in money collection status
     if (bookingData.status !== 'money_collection') {
@@ -2139,6 +2481,10 @@ router.post('/bookings/:id/rate', authenticateToken, async (req, res) => {
         error: 'Access denied - this booking does not belong to you'
       });
     }
+
+    if (sendMarketplaceRejection(res, bookingData, bookingId, 'POST /api/customer/bookings/:id/rate', userId)) {
+      return;
+    }
     
     // ✅ CRITICAL FIX: Allow rating for both 'delivered' and 'completed' statuses
     if (bookingData.status !== 'delivered' && bookingData.status !== 'completed') {
@@ -2148,56 +2494,36 @@ router.post('/bookings/:id/rate', authenticateToken, async (req, res) => {
       });
     }
     
-    // Check if rating already exists
-    const existingRatingQuery = await db.collection('ratings')
-      .where('bookingId', '==', bookingId)
-      .where('customerId', '==', userId)
-      .limit(1)
-      .get();
-    
-    if (!existingRatingQuery.empty) {
-      return res.status(400).json({
-        success: false,
-        error: 'Rating already submitted for this booking'
+    const { addBookingDriverRating } = require('../services/bookingDriverRating');
+    let ratingResult;
+    try {
+      ratingResult = await addBookingDriverRating(db, {
+        bookingId,
+        customerId: userId,
+        driverId: bookingData.driverId,
+        rating,
+        feedback,
+        categories
       });
+    } catch (ratingError) {
+      if (ratingError.code === 'DRIVER_ALREADY_RATED') {
+        return res.status(400).json({
+          success: false,
+          error: 'Rating already submitted for this booking'
+        });
+      }
+      throw ratingError;
     }
-    
-    // Create rating record
-    const ratingData = {
-      bookingId,
-      customerId: userId,
-      driverId: bookingData.driverId,
-      rating: parseInt(rating),
-      feedback: feedback || '',
-      categories: categories || {},
-      createdAt: new Date(),
-      updatedAt: new Date()
-    };
-    
-    // Add rating record
-    const ratingRef = await db.collection('ratings').add(ratingData);
-    
-    // Update driver's average rating
-    const driverRatingsQuery = await db.collection('ratings')
-      .where('driverId', '==', bookingData.driverId)
-      .get();
-    
-    const ratings = driverRatingsQuery.docs.map(doc => doc.data().rating);
-    const averageRating = ratings.reduce((sum, rating) => sum + rating, 0) / ratings.length;
-    
-    await db.collection('users').doc(bookingData.driverId).update({
-      'driver.averageRating': averageRating,
-      'driver.totalRatings': ratings.length,
-      updatedAt: new Date()
-    });
+
+    const { ratingRef, ratingData, averageRating, totalRatings } = ratingResult;
     
     console.log(`✅ [RATING] Rating submitted for booking ${bookingId}: ${rating} stars`);
-    console.log(`⭐ [RATING] Updated driver ${bookingData.driverId} average rating: ${averageRating} (from ${ratings.length} total ratings)`);
+    console.log(`⭐ [RATING] Updated driver ${bookingData.driverId} average rating: ${averageRating} (from ${totalRatings} total ratings)`);
     
     // ✅ CRITICAL FIX: Emit real-time rating update to admin dashboard (driver isolated)
     try {
       const socketService = require('../services/socket');
-      const io = socketService.getIO();
+      const io = socketService.getSocketIO();
       if (io) {
         io.to('type:admin').emit('driver_rating_updated', {
           driverId: bookingData.driverId,
@@ -2205,7 +2531,7 @@ router.post('/bookings/:id/rate', authenticateToken, async (req, res) => {
           action: 'added',
           rating: parseInt(rating),
           newAverageRating: averageRating,
-          totalRatings: ratings.length,
+          totalRatings,
           timestamp: new Date().toISOString()
         });
         console.log(`📤 [RATING] Sent driver rating update event to admin dashboard for driver ${bookingData.driverId}`);
@@ -2314,6 +2640,10 @@ router.get('/invoice/:bookingId', authenticateToken, async (req, res) => {
         error: 'Access denied'
       });
     }
+
+    if (sendMarketplaceRejection(res, bookingData, bookingId, 'GET /api/customer/invoice/:bookingId', userId)) {
+      return;
+    }
     
     // Only allow invoice download for completed bookings
     if (bookingData.status !== 'completed' && bookingData.status !== 'delivered') {
@@ -2418,76 +2748,20 @@ router.get('/invoice/:bookingId', authenticateToken, async (req, res) => {
     const format = req.query.format || 'json';
     
     if (format === 'pdf') {
-      // Generate PDF invoice (requires pdfkit or similar library)
       try {
         const PDFDocument = require('pdfkit');
+        const { parcelFilename, pipeParcelDeliveryReceipt } = require('../services/receiptService');
         const doc = new PDFDocument();
-        
-        // Set response headers for PDF download
+        const parcelDisplayId = bookingData.displayId != null ? bookingData.displayId : null;
         res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', `attachment; filename="invoice-${invoiceData.invoiceId}.pdf"`);
-        
-        // Pipe PDF to response
+        res.setHeader('Content-Disposition', `attachment; filename="${parcelFilename(parcelDisplayId)}"`);
         doc.pipe(res);
-        
-        // Add invoice content to PDF
-        doc.fontSize(20).text('EPickup Invoice', 50, 50);
-        doc.fontSize(12).text(`Invoice ID: ${invoiceData.invoiceId}`, 50, 80);
-        doc.text(`Date: ${new Date(invoiceData.invoiceDate).toLocaleDateString()}`, 50, 100);
-        doc.text(`Booking ID: ${invoiceData.bookingId}`, 50, 120);
-        
-        // Customer details
-        doc.text('Customer Details:', 50, 160);
-        doc.text(`Name: ${invoiceData.customer.name}`, 70, 180);
-        doc.text(`Phone: ${invoiceData.customer.phone}`, 70, 200);
-        doc.text(`Email: ${invoiceData.customer.email}`, 70, 220);
-        
-        // Driver details
-        if (invoiceData.driver) {
-          doc.text('Driver Details:', 50, 260);
-          doc.text(`Name: ${invoiceData.driver.name}`, 70, 280);
-          doc.text(`Phone: ${invoiceData.driver.phone}`, 70, 300);
-          doc.text(`Vehicle: ${invoiceData.driver.vehicleNumber}`, 70, 320);
-        }
-        
-        // Pickup details
-        doc.text('Pickup Details:', 50, 360);
-        doc.text(`Address: ${invoiceData.pickup.address}`, 70, 380);
-        doc.text(`Sender: ${invoiceData.pickup.name}`, 70, 400);
-        // Phone removed - sender phone not displayed
-        
-        // Dropoff details
-        doc.text('Dropoff Details:', 50, 440);
-        doc.text(`Address: ${invoiceData.dropoff.address}`, 70, 460);
-        doc.text(`Contact: ${invoiceData.dropoff.name} (${invoiceData.dropoff.phone})`, 70, 480);
-        
-        // Package details
-        doc.text('Package Details:', 50, 520);
-        doc.text(`Weight: ${invoiceData.package.weight} kg`, 70, 540);
-        doc.text(`Description: ${invoiceData.package.description}`, 70, 560);
-        
-        // Fare breakdown
-        doc.text('Fare Breakdown:', 50, 600);
-        doc.text(`Base Fare: ₹${invoiceData.fare.baseFare}`, 70, 620);
-        doc.text(`Distance Fare: ₹${invoiceData.fare.distanceFare}`, 70, 640);
-        doc.fontSize(14).text(`Total: ₹${invoiceData.fare.totalFare}`, 70, 670);
-        
-        // Payment details
-        doc.fontSize(12).text('Payment Details:', 50, 710);
-        doc.text(`Method: ${invoiceData.paymentMethod}`, 70, 730);
-        doc.text(`Status: ${invoiceData.paymentStatus}`, 70, 750);
-        
-        // Footer
-        doc.text('Thank you for using EPickup!', 50, 790);
-        
+        pipeParcelDeliveryReceipt(doc, invoiceData, parcelDisplayId);
         doc.end();
-        
-        console.log(`✅ Generated PDF invoice ${invoiceData.invoiceId} for booking ${bookingId}`);
+        console.log(`✅ Generated parcel receipt PDF for booking ${bookingId}`);
         return;
-        
       } catch (error) {
         console.error('❌ Error generating PDF invoice:', error);
-        // Fallback to JSON if PDF generation fails
       }
     }
     
@@ -2545,24 +2819,14 @@ router.post('/cancel-active-booking', [
     const activeBookingService = new ActiveBookingService();
     
     const result = await activeBookingService.cancelActiveBooking(customerId, reason);
-    
-    if (result.success) {
-      res.status(200).json({
-        success: true,
-        message: 'Active booking cancelled successfully',
-        data: result,
-        timestamp: new Date().toISOString()
-      });
-    } else {
-      res.status(400).json({
-        success: false,
-        error: {
-          code: 'CANCELLATION_FAILED',
-          message: result.message || 'Failed to cancel active booking'
-        },
-        timestamp: new Date().toISOString()
-      });
+    const http = activeCancelHttp(result);
+    if (result && result.outcome === 'refuse') {
+      return res.status(http.status).json(http.body);
     }
+    return res.status(http.status).json({
+      ...http.body,
+      timestamp: new Date().toISOString()
+    });
   } catch (error) {
     console.error('Error cancelling active booking:', error);
     res.status(500).json({
@@ -2576,5 +2840,48 @@ router.post('/cancel-active-booking', [
     });
   }
 });
+
+const {
+  readMarketplaceProfile,
+  updateMarketplaceProfile
+} = require('../services/marketplace/customerMarketplaceProfile');
+
+router.get('/profile/marketplace', authenticateToken, async (req, res) => {
+  try {
+    const data = await readMarketplaceProfile(req.user.uid);
+    return res.json({ success: true, data });
+  } catch (error) {
+    const status = error.status || 500;
+    return res.status(status).json({
+      success: false,
+      error: {
+        code: error.code || 'INTERNAL_ERROR',
+        message: status === 500 ? 'Failed to load marketplace profile' : error.message
+      }
+    });
+  }
+});
+
+router.put('/profile/marketplace', authenticateToken, async (req, res) => {
+  try {
+    const data = await updateMarketplaceProfile(req.user.uid, req.body || {});
+    return res.json({ success: true, data });
+  } catch (error) {
+    const status = error.status || 500;
+    return res.status(status).json({
+      success: false,
+      error: {
+        code: error.code || 'INTERNAL_ERROR',
+        message: status === 500 ? 'Failed to update marketplace profile' : error.message
+      }
+    });
+  }
+});
+
+const customerMarketplaceOrderRoutes = require('./customerMarketplaceOrders');
+router.use(customerMarketplaceOrderRoutes);
+
+const customerMarketplaceRoutes = require('./customerMarketplace');
+router.use('/marketplace', customerMarketplaceRoutes);
 
 module.exports = router;

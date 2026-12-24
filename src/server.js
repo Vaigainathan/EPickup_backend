@@ -146,6 +146,14 @@ const adminSignupRoutes = require('./routes/adminSignup');
 // const adminBookingManagementRoutes = require('./routes/adminBookingManagement'); // Included in adminRoutes
 const locationTrackingRoutes = require('./routes/locationTracking');
 const revenueRoutes = require('./routes/revenue');
+const adminShopsRoutes = require('./routes/adminShops');
+const adminMarketplaceRoutes = require('./routes/adminMarketplace');
+const shopAuthRoutes = require('./routes/shopAuth');
+const shopOnboardingRoutes = require('./routes/shopOnboarding');
+const shopCategoriesRoutes = require('./routes/shopCategories');
+const shopProductsRoutes = require('./routes/shopProducts');
+const shopOrdersRoutes = require('./routes/shopOrders');
+const shopRoutes = require('./routes/shop');
 console.log('✅ All routes imported successfully');
 
 // Import middleware after Firebase initialization
@@ -256,17 +264,18 @@ app.use(compression());
 if (process.env.NODE_ENV === 'development') {
   app.use(morgan('dev'));
 } else {
-  app.use(morgan('combined'));
+  app.use(morgan('combined', {
+    skip: (req, res) => res.statusCode < 400
+  }));
 }
 
 // Body parsing middleware with security limits
+const { captureRawBodyForRazorpayWebhook } = require('./utils/razorpayWebhook');
+
 app.use(express.json({ 
   limit: '1mb', // Reduced from 10mb for security
   verify: (req, res, buf) => {
-    // Additional security check for JSON payload
-    if (buf.length > 1024 * 1024) { // 1MB limit
-      throw new Error('Payload too large');
-    }
+    captureRawBodyForRazorpayWebhook(req, res, buf);
   }
 }));
 app.use(express.urlencoded({ 
@@ -449,6 +458,12 @@ app.get('/metrics', (req, res) => {
 // General authLimiter was causing 429 errors for legitimate customer logins (only 5 requests/15min in production)
 app.use('/api/auth', authRoutes); // Removed authLimiter - routes have their own user-isolated limiters
 app.use('/api/auth', refreshTokenRoutes); // Add refresh token route
+app.use('/api/shop/auth', shopAuthRoutes);
+app.use('/api/shop/onboarding', versionEnforcer, shopOnboardingRoutes);
+app.use('/api/shop/categories', versionEnforcer, shopCategoriesRoutes);
+app.use('/api/shop/products', versionEnforcer, shopProductsRoutes);
+app.use('/api/shop/orders', versionEnforcer, shopOrdersRoutes);
+app.use('/api/shop', versionEnforcer, shopRoutes);
 app.use('/api/user', appCheckMiddleware.optionalMiddleware(), userRoutes); // User profile routes (includes profile picture upload)
 
 // =============================================================================
@@ -477,51 +492,11 @@ app.use('/api/bookings', versionEnforcer, appCheckMiddleware.optionalMiddleware(
 // Payment gateway webhooks don't have user tokens - they use signature verification
 // Register webhook route BEFORE the authenticated payment routes
 const razorpayService = require('./services/razorpayService');
+const { handleRazorpayWebhookHttpRequest } = require('./utils/razorpayWebhook');
 
 app.post('/api/payments/razorpay/webhook',
   appCheckMiddleware.optionalMiddleware(),
-  async (req, res) => {
-    try {
-      console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-      console.log('📥 [WEBHOOK] Received Razorpay callback (public endpoint)');
-      console.log('📋 [WEBHOOK] Request details:', {
-        method: req.method,
-        url: req.url,
-        bodyKeys: req.body ? Object.keys(req.body) : [],
-        event: req.body?.event || 'unknown'
-      });
-      console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-
-      const signature = req.headers['x-razorpay-signature'];
-      const result = await razorpayService.handlePaymentCallback(req.body, signature);
-
-      if (result.success) {
-        return res.json({
-          success: true,
-          message: result.message || 'Webhook processed successfully',
-          timestamp: new Date().toISOString()
-        });
-      }
-
-      return res.status(400).json({
-        success: false,
-        message: 'Webhook processing failed',
-        error: result.error,
-        timestamp: new Date().toISOString()
-      });
-    } catch (error) {
-      console.error('❌ [WEBHOOK] Razorpay callback error:', error);
-      return res.status(500).json({
-        success: false,
-        message: 'Internal server error',
-        error: {
-          code: 'RAZORPAY_CALLBACK_ERROR',
-          message: error.message
-        },
-        timestamp: new Date().toISOString()
-      });
-    }
-  }
+  (req, res) => handleRazorpayWebhookHttpRequest(req, res, razorpayService)
 );
 
 // All payment routes require authentication
@@ -610,9 +585,12 @@ const { lightRateLimit } = require('./middleware/rateLimit');
 app.use('/api/admin/auth', adminAuthRoutes); // No auth required for admin login
 app.use('/api/admin/signup', lightRateLimit, adminSignupRoutes); // Admin signup route (no auth required, but with light rate limiting)
 // Import admin role validation
-const { requireAdmin } = require('./middleware/auth');
+const { requireAdmin, requireAdminRole } = require('./middleware/auth');
+const superAdminOnly = requireAdminRole(['super_admin']);
 app.use('/api/admin', adminLimiter, authMiddleware, requireAdmin, adminRoutes); // Admin routes require admin role
-app.use('/api/admin/revenue', adminLimiter, authMiddleware, requireAdmin, revenueRoutes); // Revenue routes require admin role
+app.use('/api/admin/shops', adminLimiter, authMiddleware, requireAdmin, adminShopsRoutes);
+app.use('/api/admin/marketplace', adminLimiter, authMiddleware, requireAdmin, adminMarketplaceRoutes);
+app.use('/api/admin/revenue', adminLimiter, authMiddleware, requireAdmin, superAdminOnly, revenueRoutes);
 // Note: adminBookingManagementRoutes are included in adminRoutes to avoid conflicts
 
 // Health check routes (for keepalive script) - No auth required
@@ -620,7 +598,7 @@ app.use('/api/health', healthRoutes);
 app.use('/health', healthRoutes); // Keep both for backward compatibility
 
 // Performance metrics endpoint (Admin only)
-app.get('/api/admin/performance', authMiddleware, (req, res) => {
+app.get('/api/admin/performance', authMiddleware, requireAdmin, (req, res) => {
   try {
     // Use monitoringService instead of removed performanceMonitoringService
     const metrics = monitoringService.getMetrics();
@@ -869,6 +847,51 @@ async function initializeServices() {
     const slotEnforcementService = require('./services/slotEnforcementService');
     slotEnforcementService.initialize();
     console.log('✅ Slot enforcement service initialized');
+
+    const marketplaceSyncService = require('./services/marketplaceSyncService');
+    marketplaceSyncService.start();
+    console.log('✅ Marketplace sync listener attached');
+
+    const marketplacePaymentTimeoutJob = require('./services/marketplacePaymentTimeoutJob');
+    marketplacePaymentTimeoutJob.start();
+    console.log('✅ Marketplace payment-timeout cron scheduled');
+
+    const marketplaceRefundJob = require('./services/marketplaceRefundJob');
+    marketplaceRefundJob.start();
+    console.log('✅ Marketplace refund cron scheduled');
+
+    const marketplaceHelpJob = require('./services/marketplaceHelpJob');
+    marketplaceHelpJob.start();
+    console.log('✅ Marketplace help cron scheduled');
+
+    const marketplaceSlowDriverJob = require('./services/marketplaceSlowDriverJob');
+    marketplaceSlowDriverJob.start();
+    console.log('✅ Marketplace slow-driver cron scheduled');
+
+    const marketplaceCleanupJob = require('./services/marketplaceCleanupJob');
+    marketplaceCleanupJob.start();
+    console.log('✅ Marketplace cleanup cron scheduled');
+
+    const marketplaceOrderNumberPoolJob = require('./services/marketplaceOrderNumberPoolJob');
+    marketplaceOrderNumberPoolJob.start();
+    console.log('✅ Marketplace order-number pool monitor scheduled');
+
+    const { isEnvEnabled } = require('./config/parcelDefaults');
+    if (isEnvEnabled('PARCEL_PENDING_TIMEOUT_ENABLED', true)) {
+      const parcelPendingTimeoutJob = require('./services/parcelPendingTimeoutJob');
+      parcelPendingTimeoutJob.start();
+      console.log('✅ Parcel pending-timeout cron scheduled');
+    } else {
+      console.log('ℹ️ Parcel pending-timeout cron skipped (PARCEL_PENDING_TIMEOUT_ENABLED=false)');
+    }
+
+    if (isEnvEnabled('PARCEL_STUCK_MONITOR_ENABLED', true)) {
+      const parcelStuckMonitorJob = require('./services/parcelStuckMonitorJob');
+      parcelStuckMonitorJob.start();
+      console.log('✅ Parcel stuck-booking monitor scheduled');
+    } else {
+      console.log('ℹ️ Parcel stuck-booking monitor skipped (PARCEL_STUCK_MONITOR_ENABLED=false)');
+    }
 
     // Performance monitoring handled by monitoringService
     console.log('✅ Performance monitoring consolidated into monitoringService');

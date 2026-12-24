@@ -1,8 +1,18 @@
 const admin = require('firebase-admin');
+const { Expo } = require('expo-server-sdk');
 const { getFirestore } = require('./firebase');
 const firestoreSessionService = require('./firestoreSessionService');
 const expoPushService = require('./expoPushService');
+const {
+  logDriverNewBookingOfferPushResults,
+  buildPushContextsForDrivers
+} = require('./driverOfferPushNotificationLog');
 const { NEW_ORDER_CHANNEL_ID } = require('../constants/notifications');
+const { passesDriverNewBookingNotifyEligibility } = require('../utils/driverBookingEligibility');
+const { buildNewBookingDisplayPush } = require('../utils/newBookingDisplayPush');
+const { withParcelSource } = require('./parcelSourceFilter');
+const { authorizeBookingRoomJoin } = require('./bookingRoomAuth');
+const { buildNewBookingSocketFields } = require('./marketplace/newBookingAvailablePayload');
 
 /**
  * WebSocket Event Handler Service
@@ -264,7 +274,8 @@ class WebSocketEventHandler {
         if (this.db) {
           // ✅ CRITICAL FIX: Check if driver has active bookings before any status changes
           // If driver has active booking, they MUST stay online (cannot go offline)
-          const activeBookingStatuses = ['driver_assigned', 'accepted', 'driver_enroute', 'driver_arrived', 'picked_up', 'in_transit', 'at_dropoff', 'delivered', 'money_collection'];
+          const { DRIVER_GET_ACTIVE_BOOKING_STATUSES } = require('../constants/bookingStatuses');
+          const activeBookingStatuses = DRIVER_GET_ACTIVE_BOOKING_STATUSES;
           const activeBookingQuery = this.db.collection('bookings')
             .where('driverId', '==', userId)
             .where('status', 'in', activeBookingStatuses)
@@ -341,7 +352,9 @@ class WebSocketEventHandler {
    */
   async handleTrackingSubscription(socket, data) {
     try {
-      const { tripId, userId, userType } = data; // eslint-disable-line no-unused-vars
+      const tripId = data && data.tripId;
+      const userId = socket.userId;
+      const userType = socket.userType;
 
       if (!tripId || !userId) {
         socket.emit('error', {
@@ -351,8 +364,8 @@ class WebSocketEventHandler {
         return;
       }
 
-      // Verify user has access to this trip
-      const hasAccess = await this.verifyTripAccess(userId, tripId);
+      // Identity comes from the verified socket, never from the event payload.
+      const hasAccess = await this.verifyTripAccess(userId, tripId, userType);
       if (!hasAccess) {
         socket.emit('error', {
           code: 'ACCESS_DENIED',
@@ -900,9 +913,9 @@ class WebSocketEventHandler {
       }
 
       // Get user's active trips
-      const tripsQuery = await this.db.collection('bookings')
+      const tripsQuery = await withParcelSource(this.db.collection('bookings')
         .where('status', 'in', ['driver_assigned', 'driver_enroute', 'driver_arrived', 'picked_up', 'in_transit'])
-        .where('customerId', '==', userId)
+        .where('customerId', '==', userId))
         .get();
 
       const driverTripsQuery = await this.db.collection('bookings')
@@ -1067,14 +1080,26 @@ class WebSocketEventHandler {
    * @param {string} tripId - Trip ID
    * @returns {boolean} Access verification result
    */
-  async verifyTripAccess(userId, tripId) {
+  async verifyTripAccess(userId, tripId, userType) {
     try {
       if (!this.db) return false;
 
       const tripDoc = await this.db.collection('bookings').doc(tripId).get();
       if (!tripDoc.exists) return false;
 
-      const tripData = tripDoc.data();
+      const tripData = tripDoc.data() || {};
+      if (userType === 'admin') {
+        return true;
+      }
+      if (userType === 'customer') {
+        return tripData.customerId === userId;
+      }
+      if (userType === 'driver') {
+        return tripData.driverId === userId;
+      }
+      if (userType) {
+        return false;
+      }
       return tripData.customerId === userId || tripData.driverId === userId;
 
     } catch (error) {
@@ -1101,9 +1126,27 @@ class WebSocketEventHandler {
         return;
       }
 
-      // Check if user has permission to join this room
-      const hasPermission = this.checkRoomPermission(userType, userRole, room);
-      if (!hasPermission) {
+      if (typeof room === 'string' && room.startsWith('booking:')) {
+        const bookingId = room.slice('booking:'.length);
+        if (!bookingId) {
+          socket.emit('error', {
+            code: 'INVALID_ROOM',
+            message: 'Room name is required'
+          });
+          return;
+        }
+        if (!this.db) {
+          this.db = getFirestore();
+        }
+        const decision = await authorizeBookingRoomJoin(this.db, socket, bookingId);
+        if (!decision.ok) {
+          socket.emit('error', {
+            code: decision.code,
+            message: decision.message
+          });
+          return;
+        }
+      } else if (!this.checkRoomPermission(userType, userRole, room, userId)) {
         socket.emit('error', {
           code: 'ROOM_ACCESS_DENIED',
           message: 'You do not have permission to join this room'
@@ -1215,22 +1258,30 @@ class WebSocketEventHandler {
    * @param {string} room - Room name
    * @returns {boolean} Permission result
    */
-  checkRoomPermission(userType, userRole, room) {
+  checkRoomPermission(userType, userRole, room, userId) {
     // Admin can join any room
     if (userType === 'admin' || userRole === 'admin') {
       return true;
     }
 
-    // Customer can join customer-specific rooms
-    if (userType === 'customer') {
-      // ✅ CRITICAL FIX: Use correct room naming format (booking: not booking_)
-      return room.startsWith('customer_') || room.startsWith('user:') || room.startsWith('booking:');
+    if (typeof room !== 'string' || !userId) {
+      return false;
     }
 
-    // Driver can join driver-specific rooms
+    const owns = (prefix) => {
+      if (!room.startsWith(prefix)) {
+        return false;
+      }
+      const id = room.slice(prefix.length);
+      return id.length > 0 && id === userId;
+    };
+
+    if (userType === 'customer') {
+      return owns('customer_') || owns('user:');
+    }
+
     if (userType === 'driver') {
-      // ✅ CRITICAL FIX: Use correct room naming format (booking: not booking_)
-      return room.startsWith('driver_') || room.startsWith('user:') || room.startsWith('booking:') || room.startsWith('location_');
+      return owns('driver_') || owns('user:') || owns('location_');
     }
 
     return false;
@@ -1368,349 +1419,17 @@ class WebSocketEventHandler {
    * @param {Object} data - Booking acceptance data
    */
   async handleBookingAcceptance(socket, data) {
-    try {
-      const { bookingId } = data;
-      const { userId, userType } = socket;
-
-      if (userType !== 'driver') {
-        socket.emit('error', {
-          code: 'ACCESS_DENIED',
-          message: 'Only drivers can accept bookings'
-        });
-        return;
-      }
-
-      if (!bookingId) {
-        socket.emit('error', {
-          code: 'INVALID_BOOKING_ID',
-          message: 'Booking ID is required'
-        });
-        return;
-      }
-
-      console.log(`✅ Driver ${userId} accepting booking ${bookingId} via WebSocket`);
-
-      // ✅ CRITICAL FIX: Use BookingLockService for atomic locking
-      const BookingLockService = require('./bookingLockService');
-      const bookingLockService = new BookingLockService();
-
-      // Acquire exclusive lock for booking acceptance
-      try {
-        await bookingLockService.acquireBookingLock(bookingId, userId);
-      } catch (error) {
-        if (error.message === 'BOOKING_LOCKED') {
-          // ✅ CRITICAL FIX: Before returning error, verify booking state one more time
-          // This handles edge cases where lock exists but booking wasn't actually accepted
-          const bookingRef = this.db.collection('bookings').doc(bookingId);
-          const freshBookingCheck = await bookingRef.get();
-          
-          if (freshBookingCheck.exists) {
-            const freshBooking = freshBookingCheck.data();
-            // ✅ USE VALIDATION UTILITY: Comprehensive check for all driverId edge cases
-            const bookingValidation = require('../utils/bookingValidation');
-            if (freshBooking.status === 'pending' && bookingValidation.isDriverIdEmpty(freshBooking.driverId)) {
-              // Booking is still available - lock is likely stale, log and continue anyway
-              console.warn(`⚠️ [WEBSOCKET_ACCEPT] Lock exists but booking ${bookingId} is still pending. Possible stale lock. Attempting to continue...`);
-              // Don't return - let the transaction handle the race condition
-            } else {
-              // Booking is actually assigned
-              socket.emit('error', {
-                code: 'BOOKING_ALREADY_ASSIGNED',
-                message: 'Booking already assigned',
-                details: 'This booking has already been assigned to another driver'
-              });
-              return;
-            }
-          } else {
-            socket.emit('error', {
-              code: 'BOOKING_NOT_FOUND',
-              message: 'Booking not found'
-            });
-            return;
-          }
-        } else if (error.message === 'BOOKING_ALREADY_ASSIGNED') {
-          // Booking was already assigned (checked during lock acquisition)
-          socket.emit('error', {
-            code: 'BOOKING_ALREADY_ASSIGNED',
-            message: 'Booking already assigned',
-            details: 'This booking has already been assigned to another driver'
-          });
-          return;
-        } else if (error.message === 'BOOKING_NOT_FOUND') {
-          socket.emit('error', {
-            code: 'BOOKING_NOT_FOUND',
-            message: 'Booking not found'
-          });
-          return;
-        }
-        throw error;
-      }
-
-      try {
-        // ✅ CRITICAL FIX: Use atomic Firestore transaction for booking acceptance
-        const bookingRef = this.db.collection('bookings').doc(bookingId);
-        const driverRef = this.db.collection('users').doc(userId);
-
-        await this.db.runTransaction(async (transaction) => {
-          // Get current booking and driver data within transaction
-          const [bookingDoc, driverDoc] = await Promise.all([
-            transaction.get(bookingRef),
-            transaction.get(driverRef)
-          ]);
-
-          if (!bookingDoc.exists) {
-            throw new Error('BOOKING_NOT_FOUND');
-          }
-
-          if (!driverDoc.exists) {
-            throw new Error('DRIVER_NOT_FOUND');
-          }
-
-          const bookingData = bookingDoc.data();
-          const driverData = driverDoc.data();
-
-          // ✅ CRITICAL: Check if booking is still available (atomic check)
-          if (bookingData.status !== 'pending') {
-            // If already assigned to this driver, allow it (idempotent)
-            if (bookingData.driverId === userId && bookingData.status === 'driver_assigned') {
-              console.log(`ℹ️ [WEBSOCKET_ACCEPT] Booking already assigned to driver ${userId}`);
-              return { success: true, alreadyAssigned: true };
-            }
-            throw new Error('BOOKING_ALREADY_ASSIGNED');
-          }
-
-          // Check if booking already has a driverId set
-          // ✅ USE VALIDATION UTILITY: Comprehensive check for all driverId edge cases
-          const bookingValidation = require('../utils/bookingValidation');
-          if (!bookingValidation.isDriverIdEmpty(bookingData.driverId)) {
-            const normalizedDriverId = bookingValidation.normalizeDriverId(bookingData.driverId);
-            if (normalizedDriverId !== userId) {
-              throw new Error('BOOKING_ALREADY_ASSIGNED');
-            }
-            // Same driver - allow idempotent accept
-          }
-
-          // Check if driver is still available
-          if (!driverData.driver?.isAvailable || !driverData.driver?.isOnline) {
-            throw new Error('DRIVER_NOT_AVAILABLE');
-          }
-
-          // ✅ CRITICAL FIX: Update booking atomically within transaction
-          transaction.update(bookingRef, {
-            status: 'driver_assigned',
-            driverId: userId,
-            acceptedAt: new Date(),
-            assignedAt: new Date(),
-            updatedAt: new Date(),
-            // Populate driverInfo for admin panel
-            driverInfo: {
-              name: driverData.name || 'Driver',
-              phone: driverData.phone || '',
-              rating: driverData.driver?.rating || 0,
-              vehicleNumber: driverData.driver?.vehicleDetails?.vehicleNumber || '',
-              vehicleModel: driverData.driver?.vehicleDetails?.vehicleModel || ''
-            }
-          });
-
-          // Update driver availability
-          transaction.update(driverRef, {
-            'driver.isAvailable': false,
-            'driver.currentBookingId': bookingId,
-            updatedAt: new Date()
-          });
-
-          return { success: true };
-        });
-
-        console.log(`✅ [WEBSOCKET_ACCEPT] Booking ${bookingId} accepted atomically by driver ${userId}`);
-
-        // Get updated booking data for notifications
-        const updatedBookingDoc = await bookingRef.get();
-        const updatedBookingData = updatedBookingDoc.data();
-
-        // ✅ FIXED: Create booking status update with correct status
-        const statusUpdate = {
-          bookingId,
-          status: 'driver_assigned',
-          driverId: userId,
-          timestamp: new Date().toISOString(),
-          updatedBy: userId
-        };
-
-        // Store status update
-        await this.db.collection('booking_status_updates').add(statusUpdate);
-
-        // Get driver data for notifications
-        const driverDoc = await this.db.collection('users').doc(userId).get();
-        const driverData = driverDoc.data();
-
-        // ✅ CRITICAL FIX: Get full updated booking data for customer notification
-        const fullBookingDoc = await this.db.collection('bookings').doc(bookingId).get();
-        const fullBookingData = fullBookingDoc.data();
-        
-        // ✅ CRITICAL FIX: Enhanced logging for customer notification
-        const customerRoom = `user:${updatedBookingData.customerId}`;
-        const vehicleDetails = driverData?.driver?.vehicleDetails || {};
-        const vehicleModel =
-          driverData?.driver?.vehicleModel ||
-          vehicleDetails.vehicleModel ||
-          updatedBookingData.driverInfo?.vehicleModel ||
-          '';
-        const vehicleNumber =
-          driverData?.driver?.vehicleNumber ||
-          vehicleDetails.vehicleNumber ||
-          updatedBookingData.driverInfo?.vehicleNumber ||
-          '';
-        const vehicleColor =
-          driverData?.driver?.vehicleColor ||
-          vehicleDetails.vehicleColor ||
-          updatedBookingData.driverInfo?.vehicleColor ||
-          '';
-        const vehicleType =
-          driverData?.driver?.vehicleType ||
-          vehicleDetails.vehicleType ||
-          updatedBookingData.driverInfo?.vehicleType ||
-          '';
-
-        const driverAssignedEvent = {
-          bookingId,
-          driverId: userId,
-          driver: {
-            id: userId,
-            name: driverData?.name || 'Driver',
-            phone: driverData?.phone || '',
-            vehicleNumber,
-            vehicleModel,
-            vehicleColor,
-            vehicleType,
-            rating: driverData?.driver?.rating || 4.5
-          },
-          booking: fullBookingData, // ✅ CRITICAL: Include full booking data
-          driverInfo: {
-            id: userId,
-            name: driverData?.name || 'Driver',
-            phone: driverData?.phone || '',
-            vehicleNumber,
-            vehicleModel,
-            vehicleColor,
-            vehicleType,
-            vehicleDetails
-          },
-          timestamp: new Date().toISOString()
-        };
-        
-        console.log(`📤 [WEBSOCKET_ACCEPT] Emitting driver_assigned to room: ${customerRoom}`, {
-          bookingId,
-          driverId: userId,
-          driverName: driverData?.name,
-          customerId: updatedBookingData.customerId,
-          hasBooking: !!fullBookingData,
-          hasDriverInfo: !!driverAssignedEvent.driverInfo
-        });
-        
-        // Check if room has listeners
-        const room = this.io.sockets.adapter.rooms.get(customerRoom);
-        const roomSize = room ? room.size : 0;
-        console.log(`📊 [WEBSOCKET_ACCEPT] Room ${customerRoom} has ${roomSize} connected socket(s)`);
-        
-        // ✅ CRITICAL FIX: Send to multiple rooms to ensure customer receives the event
-        // 1. User-specific room: user:${customerId}
-        // 2. Booking room: booking:${bookingId}
-        // 3. Customer type room: type:customer (for admin monitoring)
-        const userRoom = `user:${updatedBookingData.customerId}`;
-        const bookingRoom = `booking:${bookingId}`;
-        
-        console.log(`📤 [WEBSOCKET_ACCEPT] Emitting driver_assigned to multiple rooms:`, {
-          userRoom,
-          bookingRoom,
-          customerRoom,
-          bookingId,
-          driverId: userId
-        });
-        
-        // ✅ FIXED: Notify customer with correct event name and data structure, including full booking
-        this.io.to(userRoom).emit('driver_assigned', driverAssignedEvent);
-        this.io.to(bookingRoom).emit('driver_assigned', driverAssignedEvent);
-        this.io.to(customerRoom).emit('driver_assigned', driverAssignedEvent); // Keep for backward compatibility
-
-        // ✅ FIXED: Also send booking status update with full booking data
-        const statusUpdateEvent = {
-          bookingId,
-          status: 'driver_assigned',
-          booking: fullBookingData, // ✅ CRITICAL: Include full booking data
-          driverInfo: {
-            id: userId,
-            name: driverData?.name || 'Driver',
-            phone: driverData?.phone || '',
-            vehicleNumber,
-            vehicleModel,
-            vehicleColor,
-            vehicleType,
-            vehicleDetails
-          },
-          timestamp: new Date().toISOString(),
-          updatedBy: userId
-        };
-        
-        console.log(`📤 [WEBSOCKET_ACCEPT] Emitting booking_status_update to multiple rooms`);
-        this.io.to(userRoom).emit('booking_status_update', statusUpdateEvent);
-        this.io.to(bookingRoom).emit('booking_status_update', statusUpdateEvent);
-        this.io.to(customerRoom).emit('booking_status_update', statusUpdateEvent); // Keep for backward compatibility
-
-        // Notify admin
-        this.io.to(`type:admin`).emit('booking_status_update', statusUpdate);
-
-        // Confirm acceptance
-        socket.emit('booking_accepted_confirmed', {
-          success: true,
-          message: 'Booking accepted successfully',
-          data: { bookingId, driverId: userId }
-        });
-
-      } catch (transactionError) {
-        // Handle transaction errors
-        if (transactionError.message === 'BOOKING_ALREADY_ASSIGNED') {
-          socket.emit('error', {
-            code: 'BOOKING_ALREADY_ASSIGNED',
-            message: 'Booking already assigned',
-            details: 'This booking has already been assigned to another driver'
-          });
-        } else if (transactionError.message === 'DRIVER_NOT_AVAILABLE') {
-          socket.emit('error', {
-            code: 'DRIVER_NOT_AVAILABLE',
-            message: 'Driver not available',
-            details: 'Driver must be online and available to accept bookings'
-          });
-        } else if (transactionError.message === 'BOOKING_NOT_FOUND') {
-          socket.emit('error', {
-            code: 'BOOKING_NOT_FOUND',
-            message: 'Booking not found'
-          });
-        } else if (transactionError.message === 'DRIVER_NOT_FOUND') {
-          socket.emit('error', {
-            code: 'DRIVER_NOT_FOUND',
-            message: 'Driver not found'
-          });
-        } else {
-          throw transactionError;
-        }
-      } finally {
-        // ✅ CRITICAL: Always release lock
-        try {
-          await bookingLockService.releaseBookingLock(bookingId, userId);
-        } catch (lockError) {
-          console.error(`❌ [WEBSOCKET_ACCEPT] Error releasing lock for booking ${bookingId}:`, lockError);
-        }
-      }
-
-    } catch (error) {
-      console.error('❌ [WEBSOCKET_ACCEPT] Error handling booking acceptance:', error);
-      socket.emit('error', {
-        code: 'BOOKING_ACCEPTANCE_ERROR',
-        message: 'Failed to accept booking',
-        details: error.message
-      });
-    }
+    const { blockDeprecatedSocketEvent } = require('../utils/socketDeprecatedEventLog');
+    blockDeprecatedSocketEvent(
+      socket,
+      'accept_booking',
+      {
+        code: 'USE_REST_ACCEPT',
+        message: 'Use REST API to accept bookings',
+        details: 'POST /api/driver/bookings/:id/accept'
+      },
+      data
+    );
   }
 
   /**
@@ -1754,76 +1473,117 @@ class WebSocketEventHandler {
       }
 
       const bookingData = bookingDoc.data();
-      
-      // ✅ CRITICAL FIX: Make booking available again (same as HTTP API)
-      await bookingRef.update({
-        status: 'pending',
-        driverId: null,
-        'timing.assignedAt': null,
-        'cancellation.cancelledBy': 'driver',
-        'cancellation.reason': reason || 'Rejected by driver',
-        'cancellation.cancelledAt': new Date(),
-        updatedAt: new Date()
-      });
+      const bookingValidation = require('../utils/bookingValidation');
 
-      // ✅ CRITICAL FIX: Track rejection to prevent driver from seeing same booking again
-      try {
-        await this.db.collection('booking_rejections').add({
-          bookingId: bookingId,
-          driverId: userId,
-          reason: reason || 'Rejected by driver',
-          rejectedAt: new Date(),
-          createdAt: new Date()
+      if (bookingData.status !== 'pending' && bookingData.status !== 'driver_assigned') {
+        socket.emit('error', {
+          code: 'INVALID_BOOKING_STATUS',
+          message: 'Cannot reject booking',
+          details: 'Booking is not in a rejectable state. It may have already been accepted, completed, or cancelled.'
         });
-        console.log(`✅ [WEBSOCKET_REJECTION] Tracked rejection for driver ${userId} and booking ${bookingId}`);
-      } catch (rejectionError) {
-        console.error('❌ [WEBSOCKET_REJECTION] Failed to track rejection:', rejectionError);
-        // Don't fail the rejection if tracking fails
+        return;
       }
 
-      // Create booking status update
-      const statusUpdate = {
-        bookingId,
-        status: 'pending', // ✅ FIXED: Status is now pending (available again)
-        driverId: null, // ✅ FIXED: No driver assigned
-        reason: reason || 'No reason provided',
-        timestamp: new Date().toISOString(),
-        updatedBy: userId
+      const normalizedDriverId = bookingValidation.normalizeDriverId(bookingData.driverId);
+      const isAssignedToDriver = normalizedDriverId === userId;
+      const isAvailableForRejection =
+        bookingData.status === 'pending' && bookingValidation.isDriverIdEmpty(bookingData.driverId);
+
+      if (
+        !bookingValidation.isDriverIdEmpty(bookingData.driverId) &&
+        normalizedDriverId !== userId
+      ) {
+        socket.emit('error', {
+          code: 'ACCESS_DENIED',
+          message: 'Access denied',
+          details: 'You can only reject bookings assigned to you or available bookings. This booking may have been accepted by another driver.'
+        });
+        return;
+      }
+
+      if (!isAssignedToDriver && !isAvailableForRejection) {
+        socket.emit('error', {
+          code: 'ACCESS_DENIED',
+          message: 'Access denied',
+          details: 'You can only reject bookings assigned to you or available bookings. This booking may have been accepted by another driver.'
+        });
+        return;
+      }
+
+      const trackRejection = async () => {
+        try {
+          await this.db.collection('booking_rejections').add({
+            bookingId,
+            driverId: userId,
+            reason: reason || 'Rejected by driver',
+            rejectedAt: new Date(),
+            createdAt: new Date()
+          });
+          console.log(`✅ [WEBSOCKET_REJECTION] Tracked rejection for driver ${userId} and booking ${bookingId}`);
+        } catch (rejectionError) {
+          console.error('❌ [WEBSOCKET_REJECTION] Failed to track rejection:', rejectionError);
+        }
       };
 
-      // Store status update
-      await this.db.collection('booking_status_updates').add(statusUpdate);
-
-      // Notify customer
-      this.io.to(`user:${bookingData.customerId}`).emit('booking_rejected', {
-        bookingId,
-        driverId: userId,
-        reason: reason || 'No reason provided',
-        timestamp: new Date().toISOString()
-      });
-
-      // Notify admin
-      this.io.to(`type:admin`).emit('booking_status_update', statusUpdate);
-
-      // ✅ CRITICAL FIX: Notify other drivers that booking is available again
-      try {
-        console.log(`🔔 [WEBSOCKET_REJECTION] Notifying other drivers that booking ${bookingId} is available again`);
-        await this.notifyDriversOfNewBooking({
-          id: bookingId,
-          ...bookingData,
-          status: 'pending',
-          driverId: null
+      if (isAvailableForRejection) {
+        await trackRejection();
+        socket.emit('booking_rejected_confirmed', {
+          success: true,
+          message: 'Booking rejection tracked successfully',
+          data: {
+            bookingId,
+            driverId: userId,
+            rejectionType: 'available_booking'
+          }
         });
-      } catch (notificationError) {
-        console.error('❌ [WEBSOCKET_REJECTION] Failed to notify other drivers:', notificationError);
-        // Don't fail the rejection if notification fails
+        return;
       }
 
-      // Confirm rejection
+      const { applyDriverReleaseInTransaction } = require('./releaseDriverOnBookingCancel');
+      await this.db.runTransaction(async (transaction) => {
+        const driverRef = this.db.collection('users').doc(userId);
+        const driverSnap = await transaction.get(driverRef);
+        transaction.update(bookingRef, {
+          status: 'pending',
+          driverId: null,
+          'timing.assignedAt': null,
+          'cancellation.cancelledBy': 'driver',
+          'cancellation.reason': reason || 'Rejected by driver',
+          'cancellation.cancelledAt': new Date(),
+          updatedAt: new Date()
+        });
+        applyDriverReleaseInTransaction(transaction, driverRef, driverSnap, bookingId);
+      });
+
+      await this.db.collection('driverLocations').doc(userId).set({
+        currentTripId: null,
+        lastUpdated: new Date()
+      }, { merge: true });
+
+      await trackRejection();
+
+      try {
+        const updatedBookingDoc = await bookingRef.get();
+        const updatedBookingData = updatedBookingDoc.data();
+        if (updatedBookingData) {
+          console.log(`🔔 [WEBSOCKET_REJECTION] Notifying other drivers that booking ${bookingId} is available again`);
+          await this.notifyDriversOfNewBooking({
+            id: bookingId,
+            ...updatedBookingData
+          });
+        }
+      } catch (notificationError) {
+        console.error('❌ [WEBSOCKET_REJECTION] Failed to notify other drivers:', notificationError);
+      }
+
       socket.emit('booking_rejected_confirmed', {
         success: true,
-        message: 'Booking rejected successfully',
-        data: { bookingId, driverId: userId }
+        message: 'Booking rejected and made available for other drivers',
+        data: {
+          bookingId,
+          driverId: userId,
+          rejectionType: 'assigned_booking'
+        }
       });
 
     } catch (error) {
@@ -1853,39 +1613,77 @@ class WebSocketEventHandler {
         return;
       }
 
-      // ✅ CRITICAL FIX: Check for active booking before allowing offline via WebSocket
-      // This prevents WebSocket from bypassing active booking protection
-      if (isOnline === false) {
-        const activeBookingStatuses = ['driver_assigned', 'accepted', 'driver_enroute', 'driver_arrived', 'picked_up', 'in_transit', 'at_dropoff', 'delivered', 'money_collection'];
+      if (isOnline === true) {
+        socket.emit('error', {
+          code: 'USE_REST_DRIVER_STATUS',
+          message: 'Use REST API to update online status',
+          details: 'PUT /api/driver/status'
+        });
+        return;
+      }
+
+      const { DRIVER_GET_ACTIVE_BOOKING_STATUSES } = require('../constants/bookingStatuses');
+      const activeBookingStatuses = DRIVER_GET_ACTIVE_BOOKING_STATUSES;
+
+      const findActiveBooking = async () => {
         const activeBookingQuery = this.db.collection('bookings')
           .where('driverId', '==', userId)
           .where('status', 'in', activeBookingStatuses)
           .limit(1);
-        
         const activeBookingSnapshot = await activeBookingQuery.get();
-        
-        if (!activeBookingSnapshot.empty) {
-          const activeBooking = activeBookingSnapshot.docs[0].data();
-          console.warn(`⚠️ [WEBSOCKET_STATUS] Driver ${userId} trying to go offline via WebSocket but has active booking:`, {
-            bookingId: activeBookingSnapshot.docs[0].id,
-            status: activeBooking.status
-          });
-          
+        if (activeBookingSnapshot.empty) {
+          return null;
+        }
+        return {
+          bookingId: activeBookingSnapshot.docs[0].id,
+          status: activeBookingSnapshot.docs[0].data().status
+        };
+      };
+
+      if (isOnline === false) {
+        const active = await findActiveBooking();
+        if (active) {
+          console.warn(`⚠️ [WEBSOCKET_STATUS] Driver ${userId} trying to go offline via WebSocket but has active booking:`, active);
           socket.emit('error', {
             code: 'ACTIVE_BOOKING',
             message: 'Cannot go offline',
             details: 'You have an active booking. Please complete it before going offline.',
-            bookingId: activeBookingSnapshot.docs[0].id,
-            bookingStatus: activeBooking.status
+            bookingId: active.bookingId,
+            bookingStatus: active.status
           });
-          return; // Block the status update
+          return;
+        }
+      }
+
+      if (isAvailable === true) {
+        const userDoc = await this.db.collection('users').doc(userId).get();
+        const currentBookingId = userDoc.exists ? userDoc.data()?.driver?.currentBookingId : null;
+        if (typeof currentBookingId === 'string' && currentBookingId.trim() !== '') {
+          socket.emit('error', {
+            code: 'ACTIVE_BOOKING',
+            message: 'Cannot set available',
+            details: 'You have a current booking assigned. Complete or release it before marking available.',
+            bookingId: currentBookingId
+          });
+          return;
+        }
+        const active = await findActiveBooking();
+        if (active) {
+          socket.emit('error', {
+            code: 'ACTIVE_BOOKING',
+            message: 'Cannot set available',
+            details: 'You have an active booking. Please complete it before marking available.',
+            bookingId: active.bookingId,
+            bookingStatus: active.status
+          });
+          return;
         }
       }
 
       const statusData = {
         driverId: userId,
-        isOnline: Boolean(isOnline),
-        isAvailable: Boolean(isAvailable),
+        isOnline: isOnline === false ? false : undefined,
+        isAvailable: isAvailable !== undefined ? Boolean(isAvailable) : undefined,
         currentLocation: currentLocation || null,
         lastSeen: new Date(),
         timestamp: new Date().toISOString()
@@ -1893,14 +1691,14 @@ class WebSocketEventHandler {
 
       console.log(`👤 Driver status update from ${userId}:`, statusData);
 
-      // ✅ CRITICAL FIX: Update main users collection, not just driver_status collection
-      // This ensures consistency with REST API endpoint
       const { driverAvailabilityMetadataFields } = require('../utils/driverAvailabilityMetadata');
       const userUpdate = {
-        'driver.isOnline': Boolean(isOnline),
         'driver.lastSeen': new Date(),
         updatedAt: new Date()
       };
+      if (isOnline === false) {
+        userUpdate['driver.isOnline'] = false;
+      }
       if (isAvailable !== undefined) {
         userUpdate['driver.isAvailable'] = Boolean(isAvailable);
         Object.assign(userUpdate, driverAvailabilityMetadataFields('driver'));
@@ -1944,80 +1742,17 @@ class WebSocketEventHandler {
    * @param {Object} data - Booking status data
    */
   async handleBookingStatusUpdate(socket, data) {
-    try {
-      const { bookingId, status, message } = data;
-      const { userId, userType } = socket;
-
-      if (!bookingId || !status) {
-        socket.emit('error', {
-          code: 'INVALID_BOOKING_DATA',
-          message: 'Booking ID and status are required'
-        });
-        return;
-      }
-
-      // Verify user has access to this booking
-      const hasAccess = await this.verifyBookingAccess(userId, bookingId);
-      if (!hasAccess) {
-        socket.emit('error', {
-          code: 'ACCESS_DENIED',
-          message: 'You do not have access to this booking'
-        });
-        return;
-      }
-
-      console.log(`📊 Booking status update from ${userType} ${userId} for booking ${bookingId}: ${status}`);
-
-      // Update booking status in Firestore
-      const bookingRef = this.db.collection('bookings').doc(bookingId);
-      await bookingRef.update({
-        status,
-        updatedAt: new Date(),
-        lastUpdatedBy: userId
-      });
-
-      // Create status update record
-      const statusUpdate = {
-        bookingId,
-        status,
-        message: message || null,
-        updatedBy: userId,
-        userType,
-        timestamp: new Date().toISOString()
-      };
-
-      await this.db.collection('booking_status_updates').add(statusUpdate);
-
-      // Get booking data for notifications
-      const bookingDoc = await bookingRef.get();
-      const bookingData = bookingDoc.data();
-
-      // Notify relevant parties
-      if (bookingData.customerId) {
-        this.io.to(`user:${bookingData.customerId}`).emit('booking_status_update', statusUpdate);
-      }
-
-      if (bookingData.driverId) {
-        this.io.to(`user:${bookingData.driverId}`).emit('booking_status_update', statusUpdate);
-      }
-
-      // Notify admin
-      this.io.to(`type:admin`).emit('booking_status_update', statusUpdate);
-
-      // Confirm status update
-      socket.emit('booking_status_confirmed', {
-        success: true,
-        message: 'Booking status updated successfully',
-        data: statusUpdate
-      });
-
-    } catch (error) {
-      console.error('Error handling booking status update:', error);
-      socket.emit('error', {
-        code: 'BOOKING_STATUS_ERROR',
-        message: 'Failed to update booking status'
-      });
-    }
+    const { blockDeprecatedSocketEvent } = require('../utils/socketDeprecatedEventLog');
+    blockDeprecatedSocketEvent(
+      socket,
+      'update_booking_status',
+      {
+        code: 'USE_REST_STATUS_API',
+        message: 'Use REST API to update booking status',
+        details: 'PUT /api/driver/bookings/:id/status'
+      },
+      data
+    );
   }
 
   /**
@@ -2114,7 +1849,14 @@ class WebSocketEventHandler {
    */
   async notifyDriversOfNewBooking(bookingData) {
     try {
-      if (!this.io || !this.db) return;
+      if (!this.io) {
+        console.error(`[DRIVER_NOTIFY_SKIPPED] bookingId=${bookingData?.id || 'unknown'} reason=socket_io_unavailable`);
+        return;
+      }
+      if (!this.db) {
+        console.error(`[DRIVER_NOTIFY_SKIPPED] bookingId=${bookingData?.id || 'unknown'} reason=firestore_unavailable`);
+        return;
+      }
 
       console.log(`🔔 Notifying drivers of new booking: ${bookingData.id}`);
 
@@ -2174,7 +1916,16 @@ class WebSocketEventHandler {
         console.warn('⚠️ [NOTIFY_DRIVERS] Active-booking filter failed, proceeding with all drivers:', e?.message);
       }
 
-      const eligibleDocs = driversSnapshot.docs.filter(doc => !busyDriverIds.has(doc.id));
+      const eligibleDocs = driversSnapshot.docs.filter((doc) => {
+        if (busyDriverIds.has(doc.id)) {
+          return false;
+        }
+        const driverData = doc.data();
+        if (!passesDriverNewBookingNotifyEligibility(driverData)) {
+          return false;
+        }
+        return true;
+      });
       const eligibleSnapshot = {
         docs: eligibleDocs,
         size: eligibleDocs.length,
@@ -2182,14 +1933,17 @@ class WebSocketEventHandler {
       };
 
       if (eligibleSnapshot.size === 0) {
-        console.log(`🔔 [NOTIFY_DRIVERS] No eligible drivers for booking ${bookingData.id} (after filters: online, available, verified, no active booking, within range)`);
+        console.log(`🔔 [NOTIFY_DRIVERS] No eligible drivers for booking ${bookingData.id} (after filters: online, available, verified, account active, no active booking, within range)`);
         return;
       }
 
+      const marketplaceSocketFields = buildNewBookingSocketFields(bookingData);
       const notificationData = {
         type: 'new_booking',
+        ...marketplaceSocketFields,
         booking: {
           id: bookingData.id,
+          ...marketplaceSocketFields,
           pickup: bookingData.pickup,
           dropoff: bookingData.dropoff, // ✅ CRITICAL FIX: Use correct field name
           fare: bookingData.fare,
@@ -2360,15 +2114,15 @@ class WebSocketEventHandler {
         
         // ✅ CRITICAL: Check for Expo push token (primary) or FCM token (fallback)
         const pushToken = driverData.expoPushToken || driverData.fcmToken;
-        
-        if (!pushToken) {
+
+        if (!pushToken || !Expo.isExpoPushToken(pushToken)) {
           driversSkippedNoToken.push(driverId);
-          console.warn(`⚠️ [PUSH_DEBUG] Driver ${driverId} has no push token; WebSocket delivery was still attempted`);
+          console.warn(`⚠️ [PUSH_DEBUG] Driver ${driverId} has no valid Expo push token; WebSocket delivery was still attempted`);
           continue;
         }
-        
+
         driversWithToken++;
-        
+
         const loc = driverData.driver?.currentLocation;
         if (!loc) {
           driversSkippedNoLocation.push(driverId);
@@ -2432,6 +2186,8 @@ class WebSocketEventHandler {
 
       // Send two pushes: (1) data-only to trigger headless JS (play ringtone), (2) display notification for status bar
       try {
+        const offerPushContexts = buildPushContextsForDrivers(driverIds, 'new_booking');
+
         // Thing 1: Data-only push to wake headless task (no title/body/sound)
         const dataOnlyNotification = {
           // no title/body
@@ -2446,15 +2202,17 @@ class WebSocketEventHandler {
 
         const dataOnlyResult = await this.expoPushService.sendToTokens(tokens, dataOnlyNotification, {
           priority: 'high',
-          dataOnly: true
+          dataOnly: true,
+          pushContexts: offerPushContexts
         });
 
         console.log(`✅ [PUSH_NOTIFICATION] Data-only pushes sent: ${dataOnlyResult.successCount} success, ${dataOnlyResult.failureCount} failed`);
 
+        const displayCopy = buildNewBookingDisplayPush(bookingData);
         // Thing 2: Normal display notification for the status bar/banner
         const displayNotification = {
-          title: '🚗 New Booking Available!',
-          body: `Pickup: ${bookingData.pickup?.address || 'Location'}`,
+          title: displayCopy.title,
+          body: displayCopy.body,
           type: 'new_booking_display',
           bookingId: bookingData.id,
           data: {
@@ -2471,10 +2229,22 @@ class WebSocketEventHandler {
         const displayResult = await this.expoPushService.sendToTokens(tokens, displayNotification, {
           priority: 'high',
           sound: 'new_order.wav',
-          channelId: NEW_ORDER_CHANNEL_ID
+          channelId: NEW_ORDER_CHANNEL_ID,
+          pushContexts: offerPushContexts
         });
 
         console.log(`✅ [PUSH_NOTIFICATION] Display pushes sent: ${displayResult.successCount} success, ${displayResult.failureCount} failed`);
+
+        void logDriverNewBookingOfferPushResults(this.db, {
+          driverIds,
+          tickets: displayResult.results || [],
+          bookingId: bookingData.id,
+          title: displayCopy.title,
+          body: displayCopy.body
+        }).catch((logError) => {
+          console.warn('[DriverOfferPushLog] Offer notification log failed:', logError.message);
+        });
+
         if (driverIds.length > 0) {
           await bookingRef.set({
             notifiedDrivers: admin.firestore.FieldValue.arrayUnion(...driverIds),
@@ -2787,59 +2557,20 @@ class WebSocketEventHandler {
    * @param {Object} data - Payment data
    */
   async handlePaymentEvent(socket, data) {
-    try {
-      const { eventType, transactionId, bookingId, amount, status } = data;
-      const { userId, userType } = socket;
-
-      console.log(`💳 Payment event: ${eventType} for transaction ${transactionId}`);
-
-      // Update payment status in Firestore
-      await this.updatePaymentStatus(transactionId, {
-        status,
-        updatedAt: new Date(),
-        updatedBy: userId
-      });
-
-      // Notify relevant users based on event type
-      switch (eventType) {
-        case 'payment_created':
-          await this.notifyPaymentCreated(socket, data);
-          break;
-        case 'payment_completed':
-          await this.notifyPaymentCompleted(socket, data);
-          break;
-        case 'payment_failed':
-          await this.notifyPaymentFailed(socket, data);
-          break;
-        case 'payment_refunded':
-          await this.notifyPaymentRefunded(socket, data);
-          break;
-        default:
-          console.log(`Unknown payment event type: ${eventType}`);
-      }
-
-      // Notify admin dashboard
-      this.io.to('role:admin').emit('payment_update', {
-        eventType,
-        transactionId,
-        bookingId,
-        amount,
-        status,
-        userId,
-        userType,
-        timestamp: new Date().toISOString()
-      });
-
-    } catch (error) {
-      console.error('Error handling payment event:', error);
-      socket.emit('error', {
-        code: 'PAYMENT_EVENT_ERROR',
-        message: 'Failed to process payment event'
-      });
-    }
+    const { blockDeprecatedSocketEvent } = require('../utils/socketDeprecatedEventLog');
+    blockDeprecatedSocketEvent(
+      socket,
+      'payment_event',
+      {
+        code: 'USE_REST_PAYMENT',
+        message: 'Use REST API for payment flows',
+        details: 'POST /api/driver/bookings/:id/confirm-payment'
+      },
+      data
+    );
   }
 
-  /**
+    /**
    * Notify payment created
    */
   async notifyPaymentCreated(socket, data) {

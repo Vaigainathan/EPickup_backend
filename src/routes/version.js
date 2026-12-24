@@ -19,12 +19,12 @@ const getDb = () => getFirestore();
  */
 router.get('/version', async (req, res) => {
   try {
-    const appType = req.query.appType || 'customer'; // 'customer' or 'driver'
+    const appType = req.query.appType || 'customer';
     
-    if (!['customer', 'driver'].includes(appType)) {
+    if (!['customer', 'driver', 'shop'].includes(appType)) {
       return res.status(400).json({
         success: false,
-        error: 'Invalid appType. Use "customer" or "driver"'
+        error: 'Invalid appType. Use "customer", "driver", or "shop"'
       });
     }
     
@@ -56,6 +56,14 @@ router.get('/version', async (req, res) => {
           updateType: 'optional',
           appStoreUrl: 'https://play.google.com/store/apps/details?id=com.driver.epickup',
           iosAppStoreUrl: 'https://apps.apple.com/app/epickup-driver/id123456790'
+        },
+        shop: {
+          current: '1.0.10',
+          minimum: '1.0.0',
+          recommended: '1.0.10',
+          releaseNotes: 'Bug fixes and performance improvements',
+          updateType: 'optional',
+          appStoreUrl: 'https://play.google.com/store/apps/details?id=com.epickup.shop'
         }
       };
     }
@@ -96,6 +104,9 @@ router.get('/version', async (req, res) => {
 });
 
 /**
+ * Mounted without authMiddleware on /api, so this handler cannot succeed in production today;
+ * app version policy is maintained in Firestore appSettings/versions.
+ *
  * @route   PUT /api/version
  * @desc    Update app versions (Admin only)
  * @access  Private (Admin)
@@ -121,10 +132,10 @@ router.put('/version', [
       });
     }
     
-    if (!['customer', 'driver'].includes(appType)) {
+    if (!['customer', 'driver', 'shop'].includes(appType)) {
       return res.status(400).json({
         success: false,
-        error: 'Invalid appType. Use "customer" or "driver"'
+        error: 'Invalid appType. Use "customer", "driver", or "shop"'
       });
     }
     
@@ -149,12 +160,16 @@ router.put('/version', [
           recommended: recommended || current,
           releaseNotes: releaseNotes || 'Update available',
           updateType: updateType || 'optional',
-          appStoreUrl: appType === 'customer' 
+          appStoreUrl: appType === 'customer'
             ? 'https://play.google.com/store/apps/details?id=com.customer.epickup'
-            : 'https://play.google.com/store/apps/details?id=com.driver.epickup',
-          iosAppStoreUrl: appType === 'customer'
-            ? 'https://apps.apple.com/app/epickup-customer/id123456789'
-            : 'https://apps.apple.com/app/epickup-driver/id123456790',
+            : appType === 'shop'
+              ? 'https://play.google.com/store/apps/details?id=com.epickup.shop'
+              : 'https://play.google.com/store/apps/details?id=com.driver.epickup',
+          ...(appType !== 'shop' && {
+            iosAppStoreUrl: appType === 'customer'
+              ? 'https://apps.apple.com/app/epickup-customer/id123456789'
+              : 'https://apps.apple.com/app/epickup-driver/id123456790'
+          }),
           updatedAt: new Date().toISOString()
         },
         lastUpdated: new Date().toISOString()

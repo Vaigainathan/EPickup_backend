@@ -149,23 +149,6 @@ service cloud.firestore {
         isValidEmail(request.resource.data.email) &&
         request.resource.data.userType in ['customer', 'driver'];
       
-      // Allow admin users to be created in users collection
-      allow create: if isAuthenticated() && 
-        isOwner(userId) &&
-        request.resource.data.email == request.auth.token.email &&
-        request.resource.data.userType == 'admin' &&
-        request.resource.data.role == 'super_admin' &&
-        request.resource.data.keys().hasAll(['uid', 'email', 'name', 'userType', 'role', 'createdAt']) &&
-        isValidEmail(request.resource.data.email);
-      
-      // TEMPORARY: Allow creation for initial setup (remove after first admin is created)
-      allow create: if isAuthenticated() && 
-        isOwner(userId) &&
-        request.resource.data.userType == 'admin' &&
-        request.resource.data.role == 'super_admin' &&
-        request.resource.data.keys().hasAll(['uid', 'email', 'name', 'userType', 'role', 'createdAt']);
-      
-      
       allow update: if isAuthenticated() && (
         // Admin can update anything
         isAdmin() ||
@@ -181,7 +164,7 @@ service cloud.firestore {
         // Drivers can update their driver-specific fields
         (isOwner(userId) && isDriver() &&
          request.writeFields.hasOnly(['driver', 'updatedAt', 'lastSeen']) &&
-         request.resource.data.driver.keys().hasOnly(['isOnline', 'isAvailable', 'currentLocation', 'vehicleInfo', 'vehicleDetails', 'status', 'verificationStatus', 'wallet']) &&
+         request.resource.data.driver.keys().hasOnly(['isOnline', 'isAvailable', 'currentLocation', 'vehicleInfo', 'vehicleDetails', 'status', 'verificationStatus']) &&
          isValidDriverStatus(request.resource.data.driver.status) &&
          (request.resource.data.driver.vehicleDetails == null || isValidVehicleDetails(request.resource.data.driver.vehicleDetails)))
       );
@@ -503,16 +486,22 @@ service cloud.firestore {
         request.writeFields.hasOnly(['status', 'verifiedAt', 'verifiedBy', 'updatedAt']);
     }
     
-    // Support tickets - allow users to create and read their own tickets, admins full access
+    // Support tickets - marketplace order help is API-only (no client read of marketplace_order tickets)
     match /supportTickets/{ticketId} {
       allow read: if request.auth != null && 
-        (resource.data.userId == request.auth.uid ||
-         request.auth.token.role == 'admin' || 
-         request.auth.token.userType == 'admin');
-      allow create: if request.auth != null && 
+        (request.auth.token.role == 'admin' || 
+         request.auth.token.userType == 'admin' ||
+         (resource.data.category != 'marketplace_order' &&
+          (resource.data.userId == request.auth.uid ||
+           resource.data.customerId == request.auth.uid)));
+      allow create: if request.auth != null &&
+        request.resource.data.category != 'marketplace_order' &&
+        !request.resource.data.keys().hasAny(['supportNote', 'resolution', 'assignedTo', 'orderId', 'evidenceIds', 'idempotencyKey']) &&
         request.resource.data.userId == request.auth.uid &&
         request.resource.data.keys().hasAll(['userId', 'userType', 'subject', 'description', 'category', 'priority', 'status', 'createdAt']);
-      allow update: if request.auth != null && 
+      allow update: if request.auth != null &&
+        (request.auth.token.role == 'admin' || request.auth.token.userType == 'admin');
+      allow delete: if request.auth != null &&
         (request.auth.token.role == 'admin' || request.auth.token.userType == 'admin');
     }
     
@@ -602,12 +591,7 @@ service cloud.firestore {
       
       // Allow authenticated users to create their own admin profile
       // This supports both client-side and backend admin creation
-      allow create: if request.auth != null && 
-        request.resource.data.uid == request.auth.uid &&
-        request.resource.data.email == request.auth.token.email &&
-        request.resource.data.role == 'super_admin' &&
-        request.resource.data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'permissions', 'createdAt']) &&
-        isValidEmail(request.resource.data.email);
+      allow create: if false;
       
       // Allow admin users to update their own profile
       allow update: if request.auth != null && 
@@ -663,29 +647,23 @@ service cloud.firestore {
          request.auth.token.userType == 'admin');
     }
 
-    // Ratings collection - secure rating data access
+    // Ratings collection - server writes only (Admin SDK); clients read own/driver-related rows
     match /ratings/{ratingId} {
-      allow read, write: if request.auth != null && 
+      allow read: if request.auth != null && 
         (request.auth.uid == resource.data.customerId || 
          request.auth.uid == resource.data.driverId ||
          request.auth.token.role == 'admin' || 
          request.auth.token.userType == 'admin');
-      allow create: if request.auth != null && 
-        (request.auth.uid == request.resource.data.customerId || 
-         request.auth.token.role == 'admin' || 
-         request.auth.token.userType == 'admin');
+      allow create, update, delete: if false;
     }
 
     // Refunds collection - secure refund data access
     match /refunds/{refundId} {
-      allow read, write: if request.auth != null && 
+      allow read: if request.auth != null && 
         (request.auth.uid == resource.data.refundedBy || 
          request.auth.token.role == 'admin' || 
          request.auth.token.userType == 'admin');
-      allow create: if request.auth != null && 
-        (request.auth.uid == request.resource.data.refundedBy || 
-         request.auth.token.role == 'admin' || 
-         request.auth.token.userType == 'admin');
+      allow write: if false;
     }
 
     // Commission transactions - driver and admin access
@@ -904,6 +882,36 @@ service cloud.firestore {
         (isDriver() && request.resource.data.driverId == request.auth.uid &&
          request.resource.data.keys().hasAll(['bookingId', 'driverId', 'reason', 'rejectedAt']))
       );
+    }
+
+    // Marketplace orders — admin reads the order and refunds. Customers and shops
+    // use the API. signal/{docId} is the only client read, via isOwner(customerId),
+    // which matches users/{id}.originalFirebaseUID. No client writes.
+    match /marketplaceOrders/{orderId} {
+      allow read: if isAuthenticated() && isAdmin();
+      allow create, delete: if false;
+      allow update: if false;
+
+      match /private/{docId} {
+        allow read, write: if false;
+      }
+
+      match /refunds/{refundId} {
+        allow read: if isAuthenticated() && isAdmin();
+        allow write: if false;
+      }
+
+      match /signal/{docId} {
+        allow read: if isAuthenticated() && (
+          isOwner(resource.data.customerId) ||
+          request.auth.token.roleBasedUID == resource.data.customerId
+        );
+        allow write: if false;
+      }
+
+      match /{document=**} {
+        allow write: if false;
+      }
     }
 
     // Default rule - deny all other access

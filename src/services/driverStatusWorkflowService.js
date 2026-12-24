@@ -1,6 +1,7 @@
 const { FieldValue } = require('firebase-admin/firestore');
 const { getFirestore } = require('./firebase');
 const bookingStateMachine = require('./bookingStateMachine');
+const { assertHandoverComplete } = require('./marketplace/marketplaceHandoverGuard');
 
 class DriverStatusError extends Error {
   constructor(statusCode, code, message, details = {}) {
@@ -152,7 +153,12 @@ class DriverStatusWorkflowService {
         throw new DriverStatusError(
           400,
           'OUTSIDE_CONFIRMATION_RADIUS',
-          `You must be within ${limitMeters}m of the ${rule.requireLocation} location to confirm this status. You are currently ${distanceMeters}m away.`
+          `You must be within ${limitMeters}m of the ${rule.requireLocation} location to confirm this status. You are currently ${distanceMeters}m away.`,
+          {
+            distanceMeters: Number(distanceMeters),
+            limitMeters: Number(limitMeters),
+            target: rule.requireLocation
+          }
         );
       }
     }
@@ -386,6 +392,8 @@ class DriverStatusWorkflowService {
     this.ensureTransitionAllowed(currentStatus, canonicalStatus);
     this.ensureLocationRequirement(canonicalStatus, bookingData, location);
 
+    await assertHandoverComplete(db, bookingData, canonicalStatus);
+
     const updateData = this.buildStatusUpdateData({
       booking: bookingData,
       status: canonicalStatus,
@@ -528,6 +536,8 @@ class DriverStatusWorkflowService {
     }
 
     this.ensureLocationRequirement('at_dropoff', bookingData, location);
+
+    await assertHandoverComplete(db, bookingData, 'delivered');
     
     if (!['at_dropoff', 'in_transit'].includes(currentStatus)) {
       throw new DriverStatusError(

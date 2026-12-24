@@ -6,10 +6,27 @@ const { requireDriver } = require('../middleware/auth');
 const { documentStatusRateLimit } = require('../middleware/rateLimiter');
 const { speedLimiter, bookingStatusLimiter } = require('../middleware/rateLimit');
 const { documentStatusCache, invalidateUserCache } = require('../middleware/cache');
+const {
+  listLatestDriverKycDocumentsFromStorage,
+  resolveDriverKycReadUrl,
+  presentDriverKycDocumentMap,
+  signDriverKycPath
+} = require('../services/driverKycDocumentUrlService');
 const BookingLockService = require('../services/bookingLockService');
 const bookingLockService = new BookingLockService();
 const { driverStatusWorkflowService, DriverStatusError } = require('../services/driverStatusWorkflowService');
 const { idempotencyKeyMiddleware } = require('../middleware/idempotencyMiddleware');
+const {
+  loadAssignedMarketplaceContext,
+  attachMarketplaceToDriverBooking
+} = require('../services/marketplace/driverMarketplaceAssignment');
+const { prepareNoStoreResponse } = require('../middleware/noStoreResponse');
+const { resolveGrossOrderAmount } = require('../utils/resolveGrossOrderAmount');
+const { roundMoney } = require('../utils/money');
+const {
+  logDeprecatedDriverRouteHit,
+  respondDeprecatedDriverRoute
+} = require('../utils/deprecatedDriverRoute');
 
 const router = express.Router();
 
@@ -22,6 +39,83 @@ const upload = multer({
 });
 
 const fareCalculationService = require('../services/fareCalculationService');
+
+function timestampMillis(value) {
+  if (value == null) {
+    return null;
+  }
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+  if (typeof value.toMillis === 'function') {
+    return value.toMillis();
+  }
+  if (typeof value.toDate === 'function') {
+    return value.toDate().getTime();
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function distanceMeters(first, second) {
+  const radians = (degrees) => degrees * Math.PI / 180;
+  const latitudeDelta = radians(second.latitude - first.latitude);
+  const longitudeDelta = radians(second.longitude - first.longitude);
+  const firstLatitude = radians(first.latitude);
+  const secondLatitude = radians(second.latitude);
+  const haversine =
+    Math.sin(latitudeDelta / 2) ** 2 +
+    Math.cos(firstLatitude) * Math.cos(secondLatitude) *
+    Math.sin(longitudeDelta / 2) ** 2;
+  return 6371000 * 2 * Math.atan2(Math.sqrt(haversine), Math.sqrt(1 - haversine));
+}
+
+function shouldSkipTrackingFix(lastLocation, nextLocation, nowMs) {
+  if (!lastLocation) {
+    return false;
+  }
+  const lastTimestamp = timestampMillis(lastLocation.timestamp);
+  const elapsedMs = lastTimestamp == null ? null : nowMs - lastTimestamp;
+  if (elapsedMs == null || elapsedMs < 0) {
+    return false;
+  }
+
+  const sameCoordinates =
+    Number(lastLocation.latitude).toFixed(6) === Number(nextLocation.latitude).toFixed(6) &&
+    Number(lastLocation.longitude).toFixed(6) === Number(nextLocation.longitude).toFixed(6);
+  if (sameCoordinates && elapsedMs <= 10000) {
+    return true;
+  }
+
+  return elapsedMs <= 3000 && distanceMeters(lastLocation, nextLocation) < 5;
+}
+
+function logDriverRequestReceipt(req, res, route) {
+  const startedAt = Date.now();
+  const contentLength = Number(req.get('content-length'));
+  const details = {
+    route,
+    bookingId: req.params.id || req.body?.bookingId || null,
+    userId: req.user?.uid || null,
+    bytes: Number.isFinite(req.file?.size)
+      ? req.file.size
+      : Number.isFinite(contentLength) ? contentLength : 0
+  };
+
+  console.info('[DRIVER_REQUEST_RECEIVED]', JSON.stringify(details));
+  res.once('finish', () => {
+    console.info('[DRIVER_REQUEST_FINISHED]', JSON.stringify({
+      ...details,
+      durationMs: Date.now() - startedAt
+    }));
+  });
+}
 
 async function getDriverVerificationState(db, uid) {
   const userDoc = await db.collection('users').doc(uid).get();
@@ -71,7 +165,7 @@ function sendDriverNotVerified(res, verificationStatus) {
  */
 router.post('/tracking/update', [
   requireDriver,
-  body('bookingId').notEmpty().withMessage('Booking ID is required'),
+  body('bookingId').optional({ nullable: true, checkFalsy: true }),
   body('location').custom((v) => typeof v === 'object' && v !== null).withMessage('location object is required')
 ], async (req, res) => {
   try {
@@ -86,9 +180,12 @@ router.post('/tracking/update', [
         }
       });
     }
-    const { bookingId, location, estimatedArrival, speed, heading, status } = req.body;
+    const { bookingId: rawBookingId, location, estimatedArrival, speed, heading, status } = req.body;
+    const bookingId = rawBookingId ? String(rawBookingId) : null;
     const driverId = req.user.uid;
 
+    const admin = require('firebase-admin');
+    const { COMPLETED_BOOKING_STATUSES } = require('../constants/bookingStatuses');
     const { getFirestore } = require('../services/firebase');
     const db = getFirestore();
     const currentTime = new Date();
@@ -102,7 +199,88 @@ router.post('/tracking/update', [
       timestamp: currentTime
     };
 
-    // Persist latest location for driver (compatible with existing shape)
+    const writeDriverLocationOnly = async () => {
+      await db.collection('driverLocations').doc(driverId).set({
+        currentLocation: locationUpdate,
+        lastUpdated: currentTime,
+        bookingId: admin.firestore.FieldValue.delete(),
+        currentTripId: admin.firestore.FieldValue.delete()
+      }, { merge: true });
+    };
+
+    if (!bookingId) {
+      await writeDriverLocationOnly();
+      return res.status(200).json({
+        success: true,
+        message: 'Location updated',
+        data: { timestamp: currentTime.toISOString() }
+      });
+    }
+
+    const bookingRef = db.collection('bookings').doc(bookingId);
+    const bookingDoc = await bookingRef.get();
+
+    if (!bookingDoc.exists) {
+      console.warn('⚠️ [DRIVER_TRACKING] Booking not found for tracking update', { bookingId, driverId });
+      return res.status(403).json({
+        success: false,
+        error: { code: 'ACCESS_DENIED', message: 'Access denied', details: 'Booking not found' }
+      });
+    }
+
+    const bookingData = bookingDoc.data();
+    if (bookingData.driverId !== driverId) {
+      console.warn('⚠️ [DRIVER_TRACKING] Driver attempted tracking for another driver booking', {
+        bookingId,
+        driverId,
+        assignedDriverId: bookingData.driverId
+      });
+      return res.status(403).json({
+        success: false,
+        error: { code: 'ACCESS_DENIED', message: 'Access denied', details: 'You can only update tracking for your own trips' }
+      });
+    }
+
+    if (COMPLETED_BOOKING_STATUSES.includes(bookingData.status)) {
+      await writeDriverLocationOnly();
+      return res.status(200).json({
+        success: true,
+        message: 'Location updated',
+        data: { bookingId, timestamp: currentTime.toISOString() }
+      });
+    }
+
+    const customerId = bookingData.customerId;
+    const tripTrackingRef = db.collection('tripTracking').doc(bookingId);
+    const tripTrackingDoc = await tripTrackingRef.get();
+    let tripTrackingData = tripTrackingDoc.exists ? tripTrackingDoc.data() : null;
+
+    if (tripTrackingDoc.exists) {
+      if (tripTrackingData.driverId !== driverId) {
+        console.warn('⚠️ [DRIVER_TRACKING] tripTracking driver mismatch', { bookingId, driverId });
+        return res.status(403).json({
+          success: false,
+          error: { code: 'ACCESS_DENIED', message: 'Access denied', details: 'You can only update tracking for your own trips' }
+        });
+      }
+      if (!tripTrackingData.isActive) {
+        return res.status(400).json({
+          success: false,
+          error: { code: 'TRIP_NOT_ACTIVE', message: 'Trip not active', details: 'Trip tracking is not active for this booking' }
+        });
+      }
+      if (
+        (!status || status === tripTrackingData.currentStatus) &&
+        shouldSkipTrackingFix(tripTrackingData.currentLocation, locationUpdate, currentTime.getTime())
+      ) {
+        return res.status(200).json({
+          success: true,
+          message: 'Location updated',
+          data: { bookingId, timestamp: currentTime.toISOString(), skipped: true }
+        });
+      }
+    }
+
     await db.collection('driverLocations').doc(driverId).set({
       currentLocation: locationUpdate,
       lastUpdated: currentTime,
@@ -110,99 +288,59 @@ router.post('/tracking/update', [
       currentTripId: bookingId
     }, { merge: true });
 
-    // ✅ ROOT CAUSE FIX: Emit to customer and booking rooms
-    // Always attempt to emit even if booking lookup fails (defensive programming)
-    const bookingRef = db.collection('bookings').doc(bookingId);
-    const bookingDoc = await bookingRef.get();
-    let customerId = null;
-    let bookingData = null;
-
-    if (bookingDoc.exists) {
-      bookingData = bookingDoc.data();
-      customerId = bookingData.customerId;
-
-      // Maintain tripTracking + booking.tracking for API/Firestore fallbacks
-      const tripTrackingRef = db.collection('tripTracking').doc(bookingId);
-      const tripTrackingDoc = await tripTrackingRef.get();
-      let tripTrackingData = tripTrackingDoc.exists ? tripTrackingDoc.data() : null;
-
-      if (!tripTrackingDoc.exists) {
-        if (bookingData.driverId !== driverId) {
-          return res.status(403).json({
-            success: false,
-            error: { code: 'ACCESS_DENIED', message: 'Access denied', details: 'You can only update tracking for your own trips' }
-          });
-        }
-        tripTrackingData = {
-          tripId: bookingId,
-          bookingId,
-          driverId,
-          customerId: bookingData.customerId,
-          currentStatus: bookingData.status || 'driver_assigned',
-          currentLocation: locationUpdate,
-          route: {
-            pickup: bookingData.pickup?.coordinates,
-            dropoff: bookingData.dropoff?.coordinates,
-            currentRoute: null,
-            distance: null,
-            duration: null
-          },
-          trackingHistory: [{ location: locationUpdate, status: bookingData.status || 'driver_assigned', timestamp: currentTime }],
-          isActive: true,
-          startedAt: currentTime,
-          lastUpdated: currentTime,
-          createdAt: currentTime,
-          updatedAt: currentTime
-        };
-        await tripTrackingRef.set(tripTrackingData);
-      } else {
-        if (tripTrackingData.driverId !== driverId) {
-          return res.status(403).json({
-            success: false,
-            error: { code: 'ACCESS_DENIED', message: 'Access denied', details: 'You can only update tracking for your own trips' }
-          });
-        }
-        if (!tripTrackingData.isActive) {
-          return res.status(400).json({
-            success: false,
-            error: { code: 'TRIP_NOT_ACTIVE', message: 'Trip not active', details: 'Trip tracking is not active for this booking' }
-          });
-        }
-
-        const trackingHistory = tripTrackingData.trackingHistory || [];
-        trackingHistory.push({
-          location: locationUpdate,
-          status: status || tripTrackingData.currentStatus,
-          timestamp: currentTime
-        });
-        if (trackingHistory.length > 100) {
-          trackingHistory.splice(0, trackingHistory.length - 100);
-        }
-
-        const tripUpdateData = {
-          currentLocation: locationUpdate,
-          lastUpdated: currentTime,
-          updatedAt: currentTime,
-          trackingHistory
-        };
-        if (status) {
-          tripUpdateData.currentStatus = status;
-        }
-        await tripTrackingRef.update(tripUpdateData);
-      }
-
-      await bookingRef.update({
-        'tracking.isActive': true,
-        'tracking.currentLocation': locationUpdate,
-        'driver.currentLocation': locationUpdate,
+    if (!tripTrackingDoc.exists) {
+      tripTrackingData = {
+        tripId: bookingId,
+        bookingId,
+        driverId,
+        customerId: bookingData.customerId,
+        currentStatus: bookingData.status || 'driver_assigned',
+        currentLocation: locationUpdate,
+        route: {
+          pickup: bookingData.pickup?.coordinates,
+          dropoff: bookingData.dropoff?.coordinates,
+          currentRoute: null,
+          distance: null,
+          duration: null
+        },
+        trackingHistory: [{ location: locationUpdate, status: bookingData.status || 'driver_assigned', timestamp: currentTime }],
+        isActive: true,
+        startedAt: currentTime,
+        lastUpdated: currentTime,
+        createdAt: currentTime,
         updatedAt: currentTime
-      });
+      };
+      await tripTrackingRef.set(tripTrackingData);
     } else {
-      console.warn(`⚠️ [DRIVER_TRACKING] Booking ${bookingId} not found in database, attempting to emit to booking room only`);
+      const trackingHistory = Array.isArray(tripTrackingData.trackingHistory)
+        ? tripTrackingData.trackingHistory.slice()
+        : [];
+      trackingHistory.push({
+        location: locationUpdate,
+        status: status || tripTrackingData.currentStatus,
+        timestamp: currentTime
+      });
+      const cappedTrackingHistory = trackingHistory.slice(-100);
+
+      const tripUpdateData = {
+        currentLocation: locationUpdate,
+        lastUpdated: currentTime,
+        updatedAt: currentTime,
+        trackingHistory: cappedTrackingHistory
+      };
+      if (status) {
+        tripUpdateData.currentStatus = status;
+      }
+      await tripTrackingRef.update(tripUpdateData);
     }
 
-    // ✅ ROOT CAUSE FIX: Always emit to booking room (even if customerId is missing)
-    // This ensures location updates are delivered if customer is in booking room
+    await bookingRef.update({
+      'tracking.isActive': true,
+      'tracking.currentLocation': locationUpdate,
+      'driver.currentLocation': locationUpdate,
+      updatedAt: currentTime
+    });
+
     const bookingRoom = `booking:${bookingId}`;
     const payload = {
       bookingId,
@@ -212,55 +350,24 @@ router.post('/tracking/update', [
         timestamp: locationUpdate.timestamp.toISOString()
       },
       estimatedArrival,
-      // Top-level timestamp for consumers that expect it outside the location object
       timestamp: currentTime.toISOString()
     };
-    
+
     try {
       const { getSocketIO } = require('../services/socket');
       const io = getSocketIO();
-      
-      // ✅ ROOT CAUSE FIX: Always emit to booking room
-      const bookingRoomSize = io.sockets.adapter.rooms.get(bookingRoom)?.size || 0;
       io.to(bookingRoom).emit('driver_location_update', payload);
-      
-      // ✅ ROOT CAUSE FIX: Also emit to user room if customerId is available
       if (customerId) {
-        const userRoom = `user:${customerId}`;
-        const userRoomSize = io.sockets.adapter.rooms.get(userRoom)?.size || 0;
-        io.to(userRoom).emit('driver_location_update', payload);
-        
-        console.log(`📍 [DRIVER_TRACKING] Location update emitted to both rooms:`, {
-          bookingId,
-          driverId,
-          customerId,
-          userRoom,
-          bookingRoom,
-          userRoomSize,
-          bookingRoomSize,
-          location: { lat: payload.location.latitude, lng: payload.location.longitude },
-          payload: JSON.stringify(payload)
-        });
-      } else {
-        console.log(`📍 [DRIVER_TRACKING] Location update emitted to booking room only:`, {
-          bookingId,
-          driverId,
-          bookingRoom,
-          bookingRoomSize,
-          location: { lat: payload.location.latitude, lng: payload.location.longitude },
-          reason: 'customerId not found in booking document',
-          payload: JSON.stringify(payload)
-        });
+        io.to(`user:${customerId}`).emit('driver_location_update', payload);
       }
     } catch (ioErr) {
       console.error('❌ [DRIVER] Emit location failed:', ioErr);
-      // Don't fail the request - location is still saved to database
     }
 
     return res.status(200).json({
       success: true,
       message: 'Location updated',
-      data: { bookingId, timestamp: new Date().toISOString() }
+      data: { bookingId, timestamp: currentTime.toISOString() }
     });
   } catch (error) {
     console.error('❌ [DRIVER] tracking/update error:', error);
@@ -352,29 +459,6 @@ function roundCurrency(value) {
 function roundDistance(value) {
   const numeric = toNumber(value, 0);
   return Math.round((numeric + Number.EPSILON) * 100) / 100;
-}
-
-function resolveGrossOrderAmount(bookingData = {}) {
-  return toNumber(
-    bookingData.pricing?.totalAmount ??
-      bookingData.pricing?.total ??
-      bookingData.pricing?.fare ??
-      bookingData.pricing?.grandTotal ??
-      bookingData.pricing?.totalFare ??
-      bookingData.payment?.amount ??
-      bookingData.payment?.total ??
-      bookingData.fare?.total ??
-      bookingData.fare?.grossFare ??
-      bookingData.fare?.amount ??
-      bookingData.driverEarnings ??
-      bookingData.earnings?.grossFare ??
-      bookingData.earnings?.totalCollected ??
-      bookingData.totalAmount ??
-      bookingData.amount ??
-      bookingData.price ??
-      0,
-    0
-  );
 }
 
 function getISTDayBounds() {
@@ -864,16 +948,20 @@ router.get('/profile', requireDriver, async (req, res) => {
             return bTime - aTime; // Newest first
           });
 
-          const [downloadURL] = await sortedFiles[0].getSignedUrl({
-            action: 'read',
-            expires: '03-01-2500'
-          });
-
-          profilePicture = downloadURL;
+          const profilePath = sortedFiles[0].name;
+          const signed = await signDriverKycPath(profilePath);
+          profilePicture = signed.url;
           console.log('✅ [PROFILE] Profile photo fetched from Firebase Storage');
         }
       } catch (storageError) {
         console.warn('⚠️ [PROFILE] Failed to fetch profile photo from Firebase Storage:', storageError.message);
+      }
+    }
+
+    if (profilePicture) {
+      const resolvedProfile = await resolveDriverKycReadUrl({ url: profilePicture });
+      if (resolvedProfile.url) {
+        profilePicture = resolvedProfile.url;
       }
     }
     
@@ -1100,57 +1188,7 @@ router.get('/documents', requireDriver, async (req, res) => {
 
     const userData = userDoc.data();
     
-    // ✅ CRITICAL FIX: Fetch actual documents from Firebase Storage
-    const bucket = getStorage().bucket();
-    const [files] = await bucket.getFiles({
-      prefix: `drivers/${uid}/documents/`,
-    });
-
-    const documents = {};
-    const documentFiles = {};
-
-    // Group files by document type
-    for (const file of files) {
-      try {
-        const pathParts = file.name.split('/');
-        const documentType = pathParts[pathParts.length - 2];
-        
-        if (!documentFiles[documentType]) {
-          documentFiles[documentType] = [];
-        }
-        
-        const [downloadURL] = await file.getSignedUrl({
-          action: 'read',
-          expires: '03-01-2500'
-        });
-
-        const [metadata] = await file.getMetadata();
-        
-        documentFiles[documentType].push({
-          fileName: file.name.split('/').pop(),
-          filePath: file.name,
-          downloadURL: downloadURL,
-          size: metadata.size,
-          uploadedAt: metadata.timeCreated,
-          contentType: metadata.contentType,
-          customMetadata: metadata.customMetadata || {}
-        });
-      } catch (fileError) {
-        console.error(`❌ [DRIVER_DOCS] Error processing file ${file.name}:`, fileError);
-      }
-    }
-
-    // Select the latest file for each document type
-    for (const [documentType, files] of Object.entries(documentFiles)) {
-      if (files.length > 0) {
-        const sortedFiles = files.sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
-        documents[documentType] = sortedFiles[0];
-        
-        if (files.length > 1) {
-          console.warn(`⚠️ [DRIVER_DOCS] Multiple files found for ${documentType}: ${files.length} files. Using latest: ${sortedFiles[0].fileName}`);
-        }
-      }
-    }
+    const documents = await listLatestDriverKycDocumentsFromStorage(uid);
 
     // ✅ CRITICAL FIX: Get actual verification status from Firestore
     const firestoreDocs = userData.driver?.documents || userData.documents || {};
@@ -1272,6 +1310,8 @@ router.get('/documents', requireDriver, async (req, res) => {
  * @route   POST /api/driver/documents
  * @desc    Upload driver documents
  * @access  Private (Driver only)
+ * @legacy  Prefer POST /api/file-upload/driver-document (filePath + short-lived signed reads).
+ *          Still referenced by some driver-app clients; do not remove until app migration completes.
  */
 router.post('/documents', [
   requireDriver,
@@ -1377,6 +1417,7 @@ router.post('/documents', [
  * @route   PUT /api/driver/documents/:type
  * @desc    Update specific driver document
  * @access  Private (Driver only)
+ * @legacy  Prefer POST /api/file-upload/driver-document. No current driver-app callers; kept for API compatibility.
  */
 router.put('/documents/:type', [
   requireDriver,
@@ -2627,6 +2668,7 @@ router.get('/trips/:id/summary', requireDriver, async (req, res) => {
       });
     }
     
+    prepareNoStoreResponse(req, res);
     res.status(200).json({
       success: true,
       message: 'Trip summary retrieved successfully',
@@ -2833,17 +2875,8 @@ router.put('/status', [
     if (isOnline === false) {
       // ✅ COMPREHENSIVE: Include all statuses where driver is actively working on an order
       // This includes: assigned, accepted, enroute, arrived, picked up, in transit, at dropoff, delivered (waiting for payment), money collection
-      const activeBookingStatuses = [
-        'driver_assigned', 
-        'accepted', 
-        'driver_enroute', 
-        'driver_arrived', 
-        'picked_up', 
-        'in_transit', 
-        'at_dropoff', 
-        'delivered', // ✅ CRITICAL: Driver still needs to collect payment
-        'money_collection' // ✅ CRITICAL: Payment collection in progress
-      ];
+      const { DRIVER_GET_ACTIVE_BOOKING_STATUSES } = require('../constants/bookingStatuses');
+      const activeBookingStatuses = DRIVER_GET_ACTIVE_BOOKING_STATUSES;
       
       // ✅ ENHANCED: Use transaction to ensure atomic check (prevents race conditions)
       try {
@@ -2958,6 +2991,9 @@ router.put('/status', [
       hasDriverObject: !!existingData.driver
     });
 
+    // Set in the restore branch when the driver has an active booking (handler scope, read later by the update block)
+    let restoreHasActiveBooking = false;
+
     // ✅ CRITICAL FIX: Validate work slots when driver tries to go online
     // ✅ INDUSTRY STANDARD: Active booking exemption - allow staying online if driver has active order
     // ✅ APP RESTART FIX: Bypass slot validation if restoring from app restart (driver was online before app was killed)
@@ -2990,7 +3026,8 @@ router.put('/status', [
       try {
         // ✅ STEP 1: Check if driver has active booking (EXEMPTION RULE)
         // ✅ CRITICAL: Include 'delivered' - driver still needs to collect payment
-        const activeBookingStatuses = ['driver_assigned', 'accepted', 'driver_enroute', 'driver_arrived', 'picked_up', 'in_transit', 'at_dropoff', 'delivered', 'money_collection'];
+        const { DRIVER_GET_ACTIVE_BOOKING_STATUSES } = require('../constants/bookingStatuses');
+        const activeBookingStatuses = DRIVER_GET_ACTIVE_BOOKING_STATUSES;
         const activeBookingQuery = db.collection('bookings')
           .where('driverId', '==', uid)
           .where('status', 'in', activeBookingStatuses)
@@ -3193,6 +3230,26 @@ router.put('/status', [
       const userDoc = await userRef.get();
       const existingData = userDoc.data();
 
+      try {
+        const { DRIVER_GET_ACTIVE_BOOKING_STATUSES } = require('../constants/bookingStatuses');
+        const restoreActiveSnapshot = await db.collection('bookings')
+          .where('driverId', '==', uid)
+          .where('status', 'in', DRIVER_GET_ACTIVE_BOOKING_STATUSES)
+          .limit(1)
+          .get();
+        restoreHasActiveBooking = !restoreActiveSnapshot.empty;
+        if (restoreHasActiveBooking) {
+          console.log('✅ [STATUS_UPDATE] Restore with active booking - skipping restore window and availability', {
+            driverId: uid,
+            bookingId: restoreActiveSnapshot.docs[0].id,
+            status: restoreActiveSnapshot.docs[0].data().status
+          });
+        }
+      } catch (activeCheckError) {
+        // Fail open to today's behaviour (no active booking assumed)
+        console.warn('⚠️ [STATUS_UPDATE] Restore active-booking check failed:', activeCheckError);
+      }
+
       // Prefer client-provided lastStatusUpdate when available (preserve grace period on app restore)
       const clientLastStatusUpdateRaw = req.body.lastStatusUpdate;
       let lastStatusUpdateToCheck = null;
@@ -3214,7 +3271,7 @@ router.put('/status', [
       }
 
       // ✅ CRITICAL: Check if driver was online recently (within last 2 hours)
-      if (lastStatusUpdateToCheck) {
+      if (!restoreHasActiveBooking && lastStatusUpdateToCheck) {
         const lastUpdateTime = lastStatusUpdateToCheck;
         const timeSinceLastUpdate = Date.now() - lastUpdateTime.getTime();
         const maxRestoreWindow = 2 * 60 * 60 * 1000; // 2 hours
@@ -3244,6 +3301,7 @@ router.put('/status', [
       // ✅ APP RESTART FIX: Schedule an async restore validation
       // If slot checks fail temporarily (network/slowness) we accept the restore
       // and validate shortly after. This prevents timing desync between frontend and backend.
+      if (!restoreHasActiveBooking) {
       try {
         // Feature flag guard - set to 'false' to disable restore bypass behavior
         const featureEnabled = process.env.FEATURE_ENABLE_RESTORE_BYPASS !== 'false';
@@ -3276,6 +3334,7 @@ router.put('/status', [
           timestamp: new Date().toISOString()
         });
       }
+      }
     }
 
     const updateData = {
@@ -3283,7 +3342,12 @@ router.put('/status', [
       updatedAt: new Date()
     };
 
-    if (isAvailable !== undefined) {
+    // Active booking during restore: never make the driver available
+    const effectiveIsAvailable = restoreHasActiveBooking ? false : isAvailable;
+
+    if (restoreHasActiveBooking) {
+      updateData['driver.isAvailable'] = false;
+    } else if (isAvailable !== undefined) {
       const { isManualAvailabilityOverrideActive, driverAvailabilityMetadataFields } = require('../utils/driverAvailabilityMetadata');
 
       if (
@@ -3445,7 +3509,7 @@ router.put('/status', [
     const locationData = {
       driverId: uid,
       isOnline,
-        isAvailable: isAvailable !== undefined ? isAvailable : updatedData.driver?.isAvailable || false,
+        isAvailable: effectiveIsAvailable !== undefined ? effectiveIsAvailable : updatedData.driver?.isAvailable || false,
       lastUpdated: new Date()
     };
 
@@ -3471,7 +3535,7 @@ router.put('/status', [
       message: 'Driver status updated successfully',
       data: {
         isOnline,
-        isAvailable: isAvailable !== undefined ? isAvailable : userDoc.data().driver?.isAvailable || false,
+        isAvailable: effectiveIsAvailable !== undefined ? effectiveIsAvailable : userDoc.data().driver?.isAvailable || false,
         workingHours,
         workingDays
       },
@@ -4048,256 +4112,6 @@ router.post('/set-availability', [
 });
 
 /**
- * @route   GET /api/driver/bookings/test-simple
- * @desc    SIMPLE TEST - Return hardcoded booking for testing
- * @access  Private (Driver only) - FOR TESTING ONLY
- */
-router.get('/bookings/test-simple', requireDriver, async (req, res) => {
-  try {
-    console.log('🧪 [SIMPLE_TEST] Simple test endpoint accessed');
-    
-    const testBooking = {
-      id: 'test-booking-123',
-      customerId: 'test-customer-456',
-      driverId: null,
-      status: 'pending',
-      pickup: {
-        name: 'Test Customer',
-        phone: '+919876543210',
-        address: 'Test Pickup Address, Bangalore',
-        coordinates: {
-          latitude: 13.0681637,
-          longitude: 77.5021978
-        },
-        instructions: 'Test pickup instructions'
-      },
-      dropoff: {
-        name: 'Test Recipient',
-        phone: '+919876543211',
-        address: 'Test Dropoff Address, Bangalore',
-        coordinates: {
-          latitude: 13.0827,
-          longitude: 80.2707
-        },
-        instructions: 'Test dropoff instructions'
-      },
-      package: {
-        weight: 5.0,
-        weightUnit: 'kg',
-        description: 'Test package for debugging',
-        dimensions: null,
-        isFragile: false,
-        requiresSpecialHandling: false
-      },
-      vehicle: {
-        type: '2_wheeler',
-        required: false
-      },
-      fare: {
-        base: 50,
-        distance: 20,
-        time: 0,
-        total: 70,
-        currency: 'INR'
-      },
-      paymentMethod: 'cash',
-      paymentStatus: 'pending',
-      timing: {
-        createdAt: new Date(),
-        estimatedPickupTime: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
-        estimatedDeliveryTime: new Date(Date.now() + 45 * 60 * 1000).toISOString()
-      },
-      distance: {
-        total: 5.2,
-        unit: 'km'
-      },
-      rating: {
-        customerRating: null,
-        customerFeedback: null,
-        driverRating: null,
-        driverFeedback: null
-      },
-      cancellation: {
-        cancelledBy: null,
-        reason: null,
-        cancelledAt: null,
-        refundAmount: null
-      },
-      createdAt: new Date(),
-      updatedAt: new Date(),
-      distanceFromDriver: 0.5,
-      estimatedPickupTime: new Date(Date.now() + 15 * 60 * 1000).toISOString()
-    };
-
-    console.log('✅ [SIMPLE_TEST] Returning test booking');
-
-    res.status(200).json({
-      success: true,
-      message: 'SIMPLE TEST - Hardcoded booking for testing',
-      data: [testBooking], // Return as array
-      timestamp: new Date().toISOString(),
-      debug: {
-        testMode: true,
-        hardcodedBooking: true
-      }
-    });
-
-  } catch (error) {
-    console.error('❌ [SIMPLE_TEST] Error:', error);
-    res.status(500).json({
-      success: false,
-      error: 'SIMPLE TEST - Failed to return test booking',
-      timestamp: new Date().toISOString()
-    });
-  }
-});
-
-/**
- * @route   GET /api/driver/bookings/test-backdoor
- * @desc    TESTING BACKDOOR - Get all bookings without any restrictions
- * @access  Private (Driver only) - FOR TESTING ONLY
- */
-router.get('/bookings/test-backdoor', requireDriver, async (req, res) => {
-  try {
-    console.log('🚪 [TEST_BACKDOOR] Testing backdoor accessed - bypassing all restrictions');
-    
-    const db = getFirestore();
-    
-    // Get ALL pending bookings without any filtering
-    const query = db.collection('bookings')
-      .where('status', '==', 'pending')
-      .orderBy('createdAt', 'desc')
-      .limit(20);
-    
-    const snapshot = await query.get();
-    const allBookings = [];
-    
-    console.log('🔍 [TEST_BACKDOOR] Found bookings in database:', snapshot.size);
-    
-    // If no bookings exist, create a test booking
-    if (snapshot.empty) {
-      console.log('📝 [TEST_BACKDOOR] No bookings found, creating test booking...');
-      
-      const testBooking = {
-        customerId: 'test-customer-123',
-        driverId: null,
-        status: 'pending',
-        pickup: {
-          name: 'Anjuu',
-          phone: '+919876543210',
-          address: 'Adiyur Lake, Tirupathur, Tamil Nadu',
-          coordinates: {
-            latitude: 12.4950,
-            longitude: 78.5678
-          },
-          instructions: 'Call when you arrive'
-        },
-        dropoff: {
-          name: 'Test Recipient',
-          phone: '+919876543211',
-          address: '456 Park Avenue, Tirupathur, Tamil Nadu',
-          coordinates: {
-            latitude: 12.5000,
-            longitude: 78.5700
-          },
-          instructions: 'Leave at reception'
-        },
-        package: {
-          weight: 11.5,
-          weightUnit: 'kg',
-          description: 'Package delivery',
-          dimensions: null,
-          isFragile: false,
-          requiresSpecialHandling: false
-        },
-        vehicle: {
-          type: '2_wheeler',
-          required: false
-        },
-        fare: {
-          base: 50,
-          distance: 25,
-          time: 15,
-          total: 90,
-          currency: 'INR'
-        },
-        paymentMethod: 'cash',
-        paymentStatus: 'pending',
-        timing: {
-          createdAt: new Date(),
-          estimatedPickupTime: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
-          estimatedDeliveryTime: new Date(Date.now() + 45 * 60 * 1000).toISOString()
-        },
-        distance: {
-          total: 2.5,
-          unit: 'km'
-        },
-        rating: {
-          customerRating: null,
-          customerFeedback: null,
-          driverRating: null,
-          driverFeedback: null
-        },
-        cancellation: {
-          cancelledBy: null,
-          reason: null,
-          cancelledAt: null,
-          refundAmount: null
-        },
-        createdAt: new Date(),
-        updatedAt: new Date(),
-        distanceFromDriver: 0.5,
-        estimatedPickupTime: new Date(Date.now() + 15 * 60 * 1000).toISOString()
-      };
-
-      try {
-        const docRef = await db.collection('bookings').add(testBooking);
-        console.log('✅ [TEST_BACKDOOR] Test booking created with ID:', docRef.id);
-        
-        allBookings.push({
-          id: docRef.id,
-          ...testBooking
-        });
-      } catch (error) {
-        console.error('❌ [TEST_BACKDOOR] Error creating test booking:', error);
-      }
-    } else {
-      snapshot.forEach(doc => {
-        const bookingData = doc.data();
-        allBookings.push({
-          id: doc.id,
-          ...bookingData,
-          distanceFromDriver: 0, // Set to 0 for testing
-          estimatedPickupTime: bookingData.estimatedPickupTime || new Date(Date.now() + 15 * 60 * 1000).toISOString()
-        });
-      });
-    }
-
-    console.log('✅ [TEST_BACKDOOR] Returning bookings:', allBookings.length);
-
-    res.status(200).json({
-      success: true,
-      message: 'TEST BACKDOOR - All bookings retrieved without restrictions',
-      data: allBookings, // Return bookings directly as array
-      timestamp: new Date().toISOString(),
-      debug: {
-        totalBookings: allBookings.length,
-        bypassedFilters: ['distance', 'availability', 'online_status'],
-        testingMode: true
-      }
-    });
-
-  } catch (error) {
-    console.error('❌ [TEST_BACKDOOR] Error:', error);
-    res.status(500).json({
-      success: false,
-      error: 'TEST BACKDOOR - Failed to retrieve bookings',
-      timestamp: new Date().toISOString()
-    });
-  }
-});
-
-/**
  * @route   GET /api/driver/bookings/active
  * @desc    Get driver's active booking (for slot exemption)
  * @access  Private (Driver only)
@@ -4306,35 +4120,37 @@ router.get('/bookings/active', requireDriver, async (req, res) => {
   try {
     const { uid } = req.user;
     const db = getFirestore();
+    const { DRIVER_GET_ACTIVE_BOOKING_STATUSES } = require('../constants/bookingStatuses');
+    const { trySelfHealDriverOrphanRelease } = require('../services/driverOrphanReleaseService');
     
     console.log(`🔍 [DRIVER_ACTIVE_BOOKING] Getting active booking for driver: ${uid}`);
     
-    // ✅ INDUSTRY STANDARD: Check for active booking statuses
-    // ✅ CRITICAL: Include 'delivered' - driver still needs to collect payment
-    const activeBookingStatuses = [
-      'driver_assigned', 
-      'accepted', 
-      'driver_enroute', 
-      'driver_arrived', 
-      'picked_up', 
-      'in_transit', 
-      'at_dropoff',
-      'delivered', // ✅ CRITICAL: Driver still at dropoff, needs to collect payment
-      'money_collection'
-    ];
-    
-    // ✅ FIX: No orderBy needed - just check if any active booking exists
-    const activeBookingsQuery = db.collection('bookings')
+    const runQuery = () => db.collection('bookings')
       .where('driverId', '==', uid)
-      .where('status', 'in', activeBookingStatuses)
-      .limit(1);
-    
-    const snapshot = await activeBookingsQuery.get();
+      .where('status', 'in', DRIVER_GET_ACTIVE_BOOKING_STATUSES)
+      .limit(1)
+      .get();
+
+    let snapshot = await runQuery();
+    let selfHealed = false;
+
+    if (snapshot.empty) {
+      const heal = await trySelfHealDriverOrphanRelease(db, uid);
+      if (heal.healed) {
+        selfHealed = true;
+        snapshot = await runQuery();
+      }
+    }
     
     if (snapshot.empty) {
+      console.log(
+        `📋 [DRIVER_ACTIVE_BOOKING] Result for driver ${uid}: none` +
+          (selfHealed ? ' (self-healed before empty)' : '')
+      );
+      prepareNoStoreResponse(req, res);
       return res.json({
         success: true,
-        data: { booking: null },
+        data: { booking: null, ...(selfHealed ? { selfHealed: true } : {}) },
         message: 'No active booking found'
       });
     }
@@ -4343,18 +4159,32 @@ router.get('/bookings/active', requireDriver, async (req, res) => {
     const bookingData = bookingDoc.data();
     
     // Format the response
-    const booking = {
+    let booking = {
       id: bookingDoc.id,
       ...bookingData,
       createdAt: bookingData.createdAt?.toDate?.() || bookingData.createdAt,
       updatedAt: bookingData.updatedAt?.toDate?.() || bookingData.updatedAt
     };
+
+    const marketplaceContext = await loadAssignedMarketplaceContext(
+      db,
+      { ...bookingData, id: bookingDoc.id },
+      uid
+    );
+    booking = attachMarketplaceToDriverBooking(booking, marketplaceContext);
     
-    console.log(`✅ [DRIVER_ACTIVE_BOOKING] Found active booking: ${bookingDoc.id}, status: ${bookingData.status}`);
+    console.log(
+      `📋 [DRIVER_ACTIVE_BOOKING] Result for driver ${uid}: found booking ${bookingDoc.id}, status ${bookingData.status}` +
+        (selfHealed ? ' (self-healed)' : '')
+    );
     
+    prepareNoStoreResponse(req, res);
     res.json({
       success: true,
-      data: { booking },
+      data: {
+        booking,
+        ...(selfHealed ? { selfHealed: true } : {})
+      },
       message: 'Active booking retrieved successfully'
     });
     
@@ -4381,7 +4211,10 @@ router.get('/bookings/available', requireDriver, async (req, res) => {
     
     // If driver already has an active booking, return empty list
     try {
-      const activeStatuses = ['driver_assigned', 'accepted', 'driver_enroute', 'driver_arrived', 'picked_up', 'in_transit'];
+      const { DRIVER_GET_ACTIVE_BOOKING_STATUSES } = require('../constants/bookingStatuses');
+      const activeStatuses = DRIVER_GET_ACTIVE_BOOKING_STATUSES.filter(
+        (status) => status !== 'delivered' && status !== 'money_collection'
+      );
       const activeForDriver = await db.collection('bookings')
         .where('driverId', '==', uid)
         .where('status', 'in', activeStatuses)
@@ -4891,6 +4724,23 @@ router.post('/bookings/:id/accept', idempotencyKeyMiddleware, requireDriver, asy
     }
 
     const bookingData = bookingDoc.data();
+
+    // Idempotent re-accept: same driver, booking already in an active accepted status
+    const { normalizeDriverId: normalizeAcceptDriverId } = require('../utils/bookingValidation');
+    const { DRIVER_GET_ACTIVE_BOOKING_STATUSES: ACCEPT_ACTIVE_STATUSES } = require('../constants/bookingStatuses');
+    if (
+      bookingData.status !== 'pending' &&
+      normalizeAcceptDriverId(bookingData.driverId) === uid &&
+      ACCEPT_ACTIVE_STATUSES.includes(bookingData.status)
+    ) {
+      console.log('ℹ️ [ACCEPT_BOOKING] Idempotent re-accept', { bookingId: id, driverId: uid, status: bookingData.status });
+      return res.status(200).json({
+        success: true,
+        message: 'Booking already accepted',
+        data: { bookingId: id, status: bookingData.status },
+        timestamp: new Date().toISOString()
+      });
+    }
     
     // Check if booking is still available
     if (bookingData.status !== 'pending') {
@@ -4920,6 +4770,32 @@ router.post('/bookings/:id/accept', idempotencyKeyMiddleware, requireDriver, asy
     }
 
     const driverData = driverDoc.data();
+    
+    const {
+      isDriverVerified,
+      driverAccountSuspensionReason
+    } = require('../utils/driverBookingEligibility');
+
+    const suspensionReason = driverAccountSuspensionReason(driverData);
+    if (suspensionReason) {
+      return res.status(403).json({
+        success: false,
+        error: {
+          code: 'DRIVER_ACCOUNT_SUSPENDED',
+          message: 'Driver account suspended',
+          details: 'Your account cannot accept bookings at this time',
+          accountStatus: suspensionReason
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    if (!isDriverVerified(driverData)) {
+      return sendDriverNotVerified(
+        res,
+        driverData.driver?.verificationStatus || driverData.verificationStatus || 'pending'
+      );
+    }
     
     // ✅ DEBUG: Log driver status when accepting booking
     console.log('🔍 [ACCEPT_BOOKING] Driver status check:', {
@@ -5175,14 +5051,15 @@ router.post('/bookings/:id/accept', idempotencyKeyMiddleware, requireDriver, asy
         }
         
         const walletData = walletDoc.data();
-        const currentBalance = walletData.pointsBalance || 0;
+        const currentBalance = roundMoney(walletData.pointsBalance || 0);
+        const requiredCommission = roundMoney(estimatedCommission);
         
-        if (currentBalance < estimatedCommission) {
+        if (currentBalance < requiredCommission) {
           console.warn(`⚠️ [ACCEPT_BOOKING] Insufficient wallet balance:`, {
             driverId: uid,
             currentBalance,
-            requiredCommission: estimatedCommission,
-            shortfall: estimatedCommission - currentBalance
+            requiredCommission,
+            shortfall: roundMoney(requiredCommission - currentBalance)
           });
           throw new Error('INSUFFICIENT_WALLET_BALANCE');
         }
@@ -5190,8 +5067,8 @@ router.post('/bookings/:id/accept', idempotencyKeyMiddleware, requireDriver, asy
         console.log(`✅ [ACCEPT_BOOKING] Wallet balance sufficient:`, {
           driverId: uid,
           currentBalance,
-          requiredCommission: estimatedCommission,
-          remainingBalance: currentBalance - estimatedCommission
+          requiredCommission,
+          remainingBalance: roundMoney(currentBalance - requiredCommission)
         });
       } catch (walletError) {
         if (walletError.message === 'INSUFFICIENT_WALLET_BALANCE') {
@@ -5243,6 +5120,10 @@ router.post('/bookings/:id/accept', idempotencyKeyMiddleware, requireDriver, asy
           rating: freshDriverData.driver?.rating || 0,
           vehicleNumber: freshDriverData.driver?.vehicleDetails?.vehicleNumber || '',
           vehicleModel: freshDriverData.driver?.vehicleDetails?.vehicleModel || '',
+          photoUrl: freshDriverData.profilePicture
+            || freshDriverData.photoURL
+            || freshDriverData.profilePhoto
+            || null,
           // ✅ CRITICAL FIX: Include isVerified status so admin dashboard can display correctly
           isVerified: driverIsVerified
         },
@@ -5330,7 +5211,9 @@ router.post('/bookings/:id/accept', idempotencyKeyMiddleware, requireDriver, asy
 
       // Push notifications: only notify customer (driver just accepted, no self-notification)
       try {
-        await notificationService.notifyCustomerDriverAssigned(updatedBookingData, driverData);
+        if (updatedBookingData.sourceType !== 'marketplace') {
+          await notificationService.notifyCustomerDriverAssigned(updatedBookingData, driverData);
+        }
       } catch (notifyErr) {
         console.warn('⚠️ [ACCEPT_BOOKING] Notification send failed:', notifyErr?.message);
       }
@@ -5489,13 +5372,23 @@ router.post('/bookings/:id/accept', idempotencyKeyMiddleware, requireDriver, asy
       // Don't fail the accept request if stop push fails
     }
 
+    const acceptData = {
+      bookingId: id,
+      status: 'driver_assigned'
+    };
+    const marketplaceContext = await loadAssignedMarketplaceContext(
+      db,
+      { ...updatedBookingData, id },
+      uid
+    );
+    if (marketplaceContext) {
+      acceptData.marketplace = marketplaceContext;
+    }
+
     res.status(200).json({
       success: true,
       message: 'Booking accepted successfully',
-      data: {
-        bookingId: id,
-        status: 'driver_assigned'
-      },
+      data: acceptData,
       timestamp: new Date().toISOString()
     });
 
@@ -5644,6 +5537,18 @@ router.post('/bookings/:id/validate-location', [
     }
     
     const bookingData = bookingDoc.data();
+
+    if (bookingData.driverId !== uid) {
+      return res.status(403).json({
+        success: false,
+        error: {
+          code: 'ACCESS_DENIED',
+          message: 'Access denied',
+          details: 'You can only validate location for bookings assigned to you'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
     
     // Get target coordinates based on location type
     let targetLat, targetLng;
@@ -5703,6 +5608,10 @@ router.post('/bookings/:id/validate-location', [
  */
 router.post('/bookings/:id/photo-verification/upload', [
   requireDriver,
+  (req, res, next) => {
+    logDriverRequestReceipt(req, res, 'POST /api/driver/bookings/:id/photo-verification/upload');
+    next();
+  },
   // ✅ CRITICAL FIX: No rate limiting on photo upload endpoint - it's a critical workflow step
   // Rate limiting is handled at the global level, but we don't want strict limits here
   upload.single('photo'),
@@ -6088,6 +5997,124 @@ router.post('/bookings/:id/photo-verification/upload', [
 });
 
 /**
+ * @route   GET /api/driver/bookings/:id/photo-status
+ * @desc    Latest photo verification for a booking (driver-owned)
+ * @access  Private (Driver only)
+ */
+router.get('/bookings/:id/photo-status', requireDriver, async (req, res) => {
+  prepareNoStoreResponse(req, res);
+  try {
+    const { id } = req.params;
+    const { uid } = req.user;
+    const photoTypeRaw = req.query.photoType;
+    const photoType = typeof photoTypeRaw === 'string' && photoTypeRaw.trim() !== ''
+      ? photoTypeRaw.trim()
+      : 'delivery';
+
+    if (!['pickup', 'delivery'].includes(photoType)) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Invalid photoType',
+          details: 'photoType must be pickup or delivery'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    const db = getFirestore();
+    const bookingRef = db.collection('bookings').doc(id);
+    const bookingDoc = await bookingRef.get();
+
+    if (!bookingDoc.exists) {
+      return res.status(404).json({
+        success: false,
+        error: {
+          code: 'BOOKING_NOT_FOUND',
+          message: 'Booking not found'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    const bookingData = bookingDoc.data();
+    if (bookingData.driverId !== uid) {
+      return res.status(403).json({
+        success: false,
+        error: {
+          code: 'ACCESS_DENIED',
+          message: 'Access denied',
+          details: 'You can only read photo status for bookings assigned to you'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    const emptyPayload = {
+      photoUploaded: false,
+      photoUrl: null,
+      photoId: null,
+      status: null
+    };
+
+    let snapshot;
+    try {
+      snapshot = await db.collection('photoVerifications')
+        .where('bookingId', '==', id)
+        .where('photoType', '==', photoType)
+        .orderBy('uploadedAt', 'desc')
+        .limit(1)
+        .get();
+    } catch (queryError) {
+      const fallback = await db.collection('photoVerifications')
+        .where('bookingId', '==', id)
+        .where('photoType', '==', photoType)
+        .limit(25)
+        .get();
+      const docs = fallback.docs.sort((a, b) => {
+        const at = a.data().uploadedAt?.toMillis?.() || 0;
+        const bt = b.data().uploadedAt?.toMillis?.() || 0;
+        return bt - at;
+      });
+      snapshot = { empty: docs.length === 0, docs };
+    }
+
+    if (snapshot.empty) {
+      return res.status(200).json({
+        success: true,
+        data: emptyPayload,
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    const photoDoc = snapshot.docs[0];
+    const photoData = photoDoc.data();
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        photoUploaded: true,
+        photoUrl: photoData.photoUrl || photoData.downloadURL || null,
+        photoId: photoDoc.id,
+        status: photoData.status || null
+      },
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    console.error('Error getting photo status:', error);
+    return res.status(500).json({
+      success: false,
+      error: {
+        code: 'PHOTO_STATUS_ERROR',
+        message: 'Failed to get photo status'
+      },
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
  * @route   PUT /api/driver/bookings/:id/photo-verification/:photoId/status
  * @desc    Update photo verification status
  * @access  Private (Driver only)
@@ -6376,25 +6403,23 @@ router.post('/bookings/:id/cancel-at-pickup', [
 
     // Atomic transaction to update booking and create cancellation record
     await db.runTransaction(async (transaction) => {
-      // Update booking status to cancelled
+      const driverRef = db.collection('users').doc(uid);
+      const driverSnap = await transaction.get(driverRef);
+
       transaction.update(bookingRef, {
         status: 'cancelled',
         cancellation: cancellation,
         updatedAt: new Date()
       });
 
-      // Create cancellation record
       transaction.set(cancellationRef, cancellationRecord);
 
-      // Free driver (set isAvailable=true, currentBookingId=null)
-      const driverRef = db.collection('users').doc(uid);
-      const { buildSystemAvailabilityUpdate } = require('../utils/driverAvailabilityMetadata');
-      transaction.update(driverRef, {
-        ...buildSystemAvailabilityUpdate(true),
-        'driver.currentBookingId': null,
-        updatedAt: new Date()
-      });
+      const { applyDriverReleaseInTransaction } = require('../services/releaseDriverOnBookingCancel');
+      applyDriverReleaseInTransaction(transaction, driverRef, driverSnap, id);
     });
+
+    const { releaseBookingTrackingResources } = require('../services/releaseBookingTrackingResources');
+    await releaseBookingTrackingResources({ bookingId: id, driverId: uid, db });
 
     // Emit WebSocket events to customer
     try {
@@ -6509,6 +6534,7 @@ router.post('/bookings/:id/photo-verification', [
   body('location').optional().isObject().withMessage('Location must be an object'),
   body('notes').optional().isLength({ min: 0, max: 200 }).withMessage('Notes must be between 0 and 200 characters')
 ], async (req, res) => {
+  logDriverRequestReceipt(req, res, 'POST /api/driver/bookings/:id/photo-verification');
   try {
     const { id } = req.params;
     const { uid } = req.user;
@@ -6819,7 +6845,7 @@ router.post('/bookings/:id/confirm-payment', [
     
     const bookingData = bookingDoc.data();
     const bookingStateMachine = require('../services/bookingStateMachine');
-    let paymentAmount = Number(amount);
+    const clientReportedAmount = Number(amount);
     const statusBeforePayment = bookingData.status || 'unknown';
     const paymentStateBefore = bookingData.paymentStatus || 'unknown';
     const fallbackStatuses = new Set(['payment_pending', 'payment_collection', 'collecting_payment', 'payment_in_progress']);
@@ -6894,7 +6920,7 @@ router.post('/bookings/:id/confirm-payment', [
               status: 'collecting',
               initiatedBy: uid,
               initiatedAt: new Date(),
-              amount: paymentAmount
+              amount: resolveGrossOrderAmount(bookingData) || clientReportedAmount
             }
           },
           {
@@ -6917,7 +6943,7 @@ router.post('/bookings/:id/confirm-payment', [
               status: 'collecting',
               initiatedBy: uid,
               initiatedAt: new Date(),
-              amount: paymentAmount
+              amount: resolveGrossOrderAmount(bookingData) || clientReportedAmount
             },
             'timing.moneyCollectionAt': bookingData.timing?.moneyCollectionAt || new Date(),
             updatedAt: new Date()
@@ -6954,31 +6980,66 @@ router.post('/bookings/:id/confirm-payment', [
       });
     }
     
-    const resolvedBookingFare = resolveGrossOrderAmount(bookingData);
-    if (!Number.isFinite(paymentAmount) || paymentAmount <= 0) {
-      paymentAmount = resolvedBookingFare;
+    const resolvedServerFare = resolveGrossOrderAmount(bookingData);
+    let serverFare = resolvedServerFare;
+    let fareSource = 'server';
+    let fareMismatch = false;
+    if (
+      (!Number.isFinite(serverFare) || serverFare <= 0) &&
+      Number.isFinite(clientReportedAmount) &&
+      clientReportedAmount > 0
+    ) {
+      serverFare = clientReportedAmount;
+      fareSource = 'client_fallback';
+      fareMismatch = true;
+      console.error(
+        JSON.stringify({
+          event: 'PAYMENT_FARE_CLIENT_FALLBACK',
+          bookingId: id,
+          driverId: uid,
+          clientReportedAmount,
+          serverFareResolved: resolvedServerFare
+        })
+      );
+    } else if (
+      Number.isFinite(clientReportedAmount) &&
+      serverFare > 0 &&
+      Math.abs(serverFare - clientReportedAmount) > 1
+    ) {
+      fareMismatch = true;
+      console.warn(
+        JSON.stringify({
+          event: 'PAYMENT_FARE_MISMATCH',
+          bookingId: id,
+          driverId: uid,
+          clientReportedAmount,
+          serverFare,
+          delta: clientReportedAmount - serverFare
+        })
+      );
     }
-    if (!Number.isFinite(paymentAmount) || paymentAmount <= 0) {
+    if (!Number.isFinite(serverFare) || serverFare <= 0) {
       return res.status(400).json({
         success: false,
         error: {
           code: 'INVALID_FARE_AMOUNT',
           message: 'Unable to resolve a valid fare for payment confirmation',
-          details: 'The request amount was missing or zero and no fare could be resolved from the booking document'
+          details: 'No authoritative fare could be resolved from the booking document'
         },
         timestamp: new Date().toISOString()
       });
     }
-    if (resolvedBookingFare > 0 && Math.abs(resolvedBookingFare - paymentAmount) > 1) {
-      console.warn(`⚠️ [PAYMENT_CONFIRM] Payment amount mismatch: received ₹${paymentAmount}, expected ₹${resolvedBookingFare}`);
-    }
-    
+    const paymentAmount = serverFare;
+
     // Create payment record
     const paymentRecord = {
       bookingId: id,
       driverId: uid,
       customerId: bookingData.customerId,
       amount: paymentAmount,
+      clientReportedAmount: Number.isFinite(clientReportedAmount) ? clientReportedAmount : null,
+      fareSource,
+      fareMismatch,
       paymentMethod: paymentMethod || 'cash',
       transactionId: transactionId,
       status: 'completed',
@@ -7258,17 +7319,14 @@ router.post('/bookings/:id/confirm-payment', [
         const driverData = driverSnap.data();
         currentEarnings = resolveDriverTotalEarnings(driverData);
 
-        const requestedFare = Number(amount);
-        const bookingFareFallback = resolveGrossOrderAmount(bookingDataTx);
-        const calculatedFare = Number.isFinite(requestedFare) && requestedFare > 0
-          ? requestedFare
-          : bookingFareFallback;
+        let calculatedFare = resolveGrossOrderAmount(bookingDataTx);
+        if ((!Number.isFinite(calculatedFare) || calculatedFare <= 0) && Number.isFinite(paymentAmount) && paymentAmount > 0) {
+          calculatedFare = paymentAmount;
+        }
 
         if (!Number.isFinite(calculatedFare) || calculatedFare <= 0) {
           throw new Error('INVALID_FARE_AMOUNT');
         }
-
-        paymentAmount = calculatedFare;
         const existingDriverEarnings = resolveGrossOrderAmount({
           ...bookingDataTx,
           driverEarnings: bookingDataTx.driverEarnings,
@@ -7277,11 +7335,11 @@ router.post('/bookings/:id/confirm-payment', [
 
         const existingCommission = bookingDataTx.commissionDeducted?.amount ?? bookingDataTx.commissionDeducted ?? null;
         if (existingCommission) {
-          commissionAmount = Number(bookingDataTx.commissionDeducted?.amount ?? bookingDataTx.commissionDeducted ?? 0);
+          commissionAmount = roundMoney(bookingDataTx.commissionDeducted?.amount ?? bookingDataTx.commissionDeducted ?? 0);
           commissionDeducted = true;
           commissionTransactionId = bookingDataTx.commissionDeducted?.transactionId || null;
           const walletSnap = await transaction.get(walletRef);
-          newPointsBalance = walletSnap.exists ? Number(walletSnap.data().pointsBalance || 0) : 0;
+          newPointsBalance = walletSnap.exists ? roundMoney(walletSnap.data().pointsBalance || 0) : 0;
         } else {
           const exactDistanceKm = Number(
             bookingDataTx.distance?.total ??
@@ -7297,11 +7355,11 @@ router.post('/bookings/:id/confirm-payment', [
             fareBreakdown = fareCalculationService.calculateFare(0.5);
           }
 
-          commissionAmount = Number(fareBreakdown.commission || 0);
+          commissionAmount = roundMoney(fareBreakdown.commission || 0);
 
           const walletSnap = await transaction.get(walletRef);
           const walletData = walletSnap.exists ? walletSnap.data() : null;
-          const currentPointsBalance = Number(walletData?.pointsBalance || 0);
+          const currentPointsBalance = roundMoney(walletData?.pointsBalance || 0);
 
           if (!walletSnap.exists) {
             transaction.set(walletRef, {
@@ -7336,10 +7394,10 @@ router.post('/bookings/:id/confirm-payment', [
             commissionDeducted = false;
             newPointsBalance = currentPointsBalance;
           } else {
-            const newBalance = currentPointsBalance - commissionAmount;
+            const newBalance = roundMoney(currentPointsBalance - commissionAmount);
             transaction.update(walletRef, {
               pointsBalance: newBalance,
-              totalPointsSpent: Number(walletData?.totalPointsSpent || 0) + commissionAmount,
+              totalPointsSpent: roundMoney(Number(walletData?.totalPointsSpent || 0) + commissionAmount),
               lastUpdated: new Date()
             });
 
@@ -7460,7 +7518,8 @@ router.post('/bookings/:id/confirm-payment', [
       // ✅ CRITICAL FIX: Always emit wallet update event (even if commission deduction failed)
       // This ensures wallet screen refreshes and shows the transaction status
       try {
-        const io = require('../services/socket').getIO();
+        const { getSocketIO } = require('../services/socket');
+        const io = getSocketIO();
         if (io) {
           // Get current wallet balance for the event
           const currentWalletResult = await walletServiceInstance.getPointsBalance(uid);
@@ -7501,7 +7560,8 @@ router.post('/bookings/:id/confirm-payment', [
       
       // ✅ CRITICAL FIX: Emit real-time earnings update to admin dashboard
       try {
-        const io = require('../services/socket').getIO();
+        const { getSocketIO } = require('../services/socket');
+        const io = getSocketIO();
         if (io) {
           io.to('type:admin').emit('driver_earnings_updated', {
             driverId: uid,
@@ -8024,6 +8084,7 @@ router.get('/bookings/:id/status', requireDriver, async (req, res) => {
       });
     }
     
+    prepareNoStoreResponse(req, res);
     res.status(200).json({
       success: true,
       data: {
@@ -8051,125 +8112,18 @@ router.get('/bookings/:id/status', requireDriver, async (req, res) => {
 
 /**
  * @route   POST /api/driver/bookings/:id/complete-delivery
- * @desc    Complete delivery and process commission
+ * @desc    DEPRECATED — use POST /api/driver/complete-delivery
  * @access  Private (Driver only)
  */
-router.post('/bookings/:id/complete-delivery', [
-  requireDriver,
-  body('driverEarnings').isFloat({ min: 0 }).withMessage('Driver earnings must be a positive number'),
-  body('commission').isFloat({ min: 0 }).withMessage('Commission must be a positive number')
-], async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { uid } = req.user;
-    const { driverEarnings, commission } = req.body;
-    
-    const db = getFirestore();
-    const bookingRef = db.collection('bookings').doc(id);
-    const bookingDoc = await bookingRef.get();
-    
-    if (!bookingDoc.exists) {
-      return res.status(404).json({
-        success: false,
-        error: 'Booking not found'
-      });
-    }
-    
-    // ✅ CRITICAL FIX: Check if earnings record already exists (from payment confirmation)
-    const existingEarningsSnapshot = await db.collection('driver_earnings')
-      .where('driverId', '==', uid)
-      .where('bookingId', '==', id)
-      .where('status', '==', 'completed')
-      .get();
-
-    const bookingData = bookingDoc.data();
-    const grossOrderAmount = Number(
-      bookingData.pricing?.totalAmount ??
-      bookingData.pricing?.total ??
-      bookingData.payment?.amount ??
-      bookingData.fare?.total ??
-      driverEarnings
-    );
-    
-    if (existingEarningsSnapshot.size > 0) {
-      console.log(`⚠️ [COMPLETE_DELIVERY] Earnings record already exists for booking ${id}. Skipping duplicate creation.`);
-      // Booking is already completed with earnings - just return success
-      return res.status(200).json({
-        success: true,
-        data: {
-          message: 'Delivery already completed with earnings recorded',
-          driverEarnings: existingEarningsSnapshot.docs[0].data().amount || driverEarnings,
-          commission: existingEarningsSnapshot.docs[0].data().commission || commission
-        }
-      });
-    }
-    
-    // Update booking status to completed
-    await bookingRef.update({
-      status: 'completed',
-      completedAt: new Date(),
-      completedBy: uid,
-      driverEarnings: grossOrderAmount,
-      earnings: {
-        driverEarnings: grossOrderAmount,
-        commission,
-        totalAmount: grossOrderAmount
-      },
-      updatedAt: new Date()
-    });
-    
-    // Update driver earnings
-    const driverRef = db.collection('users').doc(uid);
-    const driverDoc = await driverRef.get();
-    
-    if (driverDoc.exists) {
-      const driverData = driverDoc.data();
-      const currentEarnings = driverData.totalEarnings || 0;
-      const currentBalance = driverData.wallet?.balance || 0;
-      
-      await driverRef.update({
-        totalEarnings: currentEarnings + grossOrderAmount,
-        'wallet.balance': currentBalance + grossOrderAmount,
-        'wallet.lastUpdated': new Date(),
-        updatedAt: new Date()
-      });
-    }
-    
-    // ✅ CRITICAL FIX: Create earnings record only if it doesn't exist
-    await db.collection('driver_earnings').add({
-      bookingId: id,
-      driverId: uid,
-      amount: grossOrderAmount,
-      commission,
-      totalFare: grossOrderAmount,
-      earnedAt: new Date(),
-      status: 'completed'
-    });
-    
-    res.status(200).json({
-      success: true,
-      data: {
-        message: 'Delivery completed successfully',
-        driverEarnings: grossOrderAmount,
-        commission,
-        totalFare: grossOrderAmount
-      }
-    });
-    
-  } catch (error) {
-    console.error('Error completing delivery:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to complete delivery'
-    });
-  }
+router.post('/bookings/:id/complete-delivery', requireDriver, async (req, res) => {
+  logDeprecatedDriverRouteHit('POST /api/driver/bookings/:id/complete-delivery', req);
+  return respondDeprecatedDriverRoute(res, {
+    message: 'Legacy complete-delivery endpoint removed',
+    details: 'This endpoint duplicated earnings writes. Use the workflow complete-delivery API instead.',
+    replacement: 'POST /api/driver/complete-delivery'
+  });
 });
 
-/**
- * @route   POST /api/driver/bookings/:id/reject
- * @desc    Reject a booking
- * @access  Private (Driver only)
- */
 router.post('/bookings/:id/reject', [
   requireDriver,
   body('reason')
@@ -8247,23 +8201,27 @@ router.post('/bookings/:id/reject', [
 
     // ✅ CRITICAL FIX: Handle rejection based on booking state
     if (isAssignedToDriver) {
-      // Driver is rejecting an assigned booking - make it available again
-      await bookingRef.update({
-        status: 'pending',
-        driverId: null,
-        'timing.assignedAt': null,
-        'cancellation.cancelledBy': 'driver',
-        'cancellation.reason': reason || 'Rejected by driver',
-        'cancellation.cancelledAt': new Date(),
-        updatedAt: new Date()
+      const { applyDriverReleaseInTransaction } = require('../services/releaseDriverOnBookingCancel');
+      await db.runTransaction(async (transaction) => {
+        const driverRef = db.collection('users').doc(uid);
+        const driverSnap = await transaction.get(driverRef);
+        transaction.update(bookingRef, {
+          status: 'pending',
+          driverId: null,
+          'timing.assignedAt': null,
+          'cancellation.cancelledBy': 'driver',
+          'cancellation.reason': reason || 'Rejected by driver',
+          'cancellation.cancelledAt': new Date(),
+          updatedAt: new Date()
+        });
+        applyDriverReleaseInTransaction(transaction, driverRef, driverSnap, id);
       });
-      
-      // Remove current trip from driver location (merge: true — doc may not exist for new drivers)
+
       await db.collection('driverLocations').doc(uid).set({
         currentTripId: null,
         lastUpdated: new Date()
       }, { merge: true });
-      
+
       console.log(`✅ [BOOKING_REJECTION] Driver ${uid} rejected assigned booking ${id}, made available again`);
     } else {
       // Driver is rejecting an available booking - just track the rejection
@@ -8337,109 +8295,19 @@ router.post('/bookings/:id/reject', [
 });
 
 /**
- * @route   PUT /api/driver/bookings/:id/status
- * @desc    Update booking status (start trip, pickup, delivery, etc.)
+ * @route   PUT /api/driver/:id/status
+ * @desc    DEPRECATED legacy path — use PUT /api/driver/bookings/:id/status
  * @access  Private (Driver only)
  */
-router.put('/:id/status', [
-  requireDriver,
-  body('status')
-    .isIn(['driver_enroute', 'driver_arrived', 'picked_up', 'in_transit', 'at_dropoff', 'delivered'])
-    .withMessage('Invalid status'),
-  body('location')
-    .optional()
-    .isObject()
-    .withMessage('Location must be an object'),
-  body('eta')
-    .optional()
-    .isNumeric()
-    .withMessage('ETA must be a number')
-], async (req, res) => {
-  try {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'VALIDATION_ERROR',
-          message: 'Validation failed',
-          details: errors.array()
-        },
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    const { id } = req.params;
-    const { uid } = req.user;
-    const { status, location, eta } = req.body;
-    const db = getFirestore();
-
-    // Verify booking exists and driver is assigned
-    const bookingRef = db.collection('bookings').doc(id);
-    const bookingDoc = await bookingRef.get();
-    
-    if (!bookingDoc.exists) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          code: 'BOOKING_NOT_FOUND',
-          message: 'Booking not found'
-        },
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    const bookingData = bookingDoc.data();
-    
-    if (bookingData.driverId !== uid) {
-      return res.status(403).json({
-        success: false,
-        error: {
-          code: 'ACCESS_DENIED',
-          message: 'You can only update bookings assigned to you'
-        },
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    // ✅ FIXED: Use LiveTrackingService for status updates
-    const liveTrackingService = require('../services/liveTrackingService');
-    
-    // Update driver location if provided
-    if (location) {
-      await liveTrackingService.updateDriverLocation(uid, location, id);
-    }
-
-    // Update booking status with live tracking
-    await liveTrackingService.updateBookingStatus(id, status, uid, {
-      eta: eta || null,
-      updatedAt: new Date()
-    });
-
-    res.status(200).json({
-      success: true,
-      message: 'Booking status updated successfully',
-      data: {
-        bookingId: id,
-        status,
-        timestamp: new Date().toISOString()
-      },
-      timestamp: new Date().toISOString()
-    });
-
-  } catch (error) {
-    console.error('Error updating booking status:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'BOOKING_STATUS_UPDATE_ERROR',
-        message: 'Failed to update booking status',
-        details: error.message
-      },
-      timestamp: new Date().toISOString()
-    });
-  }
+router.put('/:id/status', requireDriver, async (req, res) => {
+  logDeprecatedDriverRouteHit('PUT /api/driver/:id/status', req);
+  return respondDeprecatedDriverRoute(res, {
+    message: 'Legacy booking status path removed',
+    details: 'Use the bookings-scoped status endpoint with driverStatusWorkflowService.',
+    replacement: 'PUT /api/driver/bookings/:id/status'
+  });
 });
+
 router.put('/bookings/:id/status', [
   requireDriver,
   bookingStatusLimiter, // ✅ CRITICAL FIX: Use lenient rate limiter for booking status updates
@@ -8678,6 +8546,30 @@ router.put('/bookings/:id/status', [
     // ✅ CRITICAL FIX: Variables are already defined in outer scope (bookingId, driverId, requestedStatus)
 
     if (error instanceof DriverStatusError) {
+      const loc = req.body?.location;
+      const hasLocation =
+        !!loc &&
+        typeof loc.latitude === 'number' &&
+        typeof loc.longitude === 'number';
+      const rejectLog = {
+        bookingId,
+        driverId,
+        requestedStatus,
+        code: error.code,
+        hasLocation
+      };
+      if (error.details && typeof error.details === 'object') {
+        if (error.details.distanceMeters != null) {
+          rejectLog.distanceMeters = error.details.distanceMeters;
+        }
+        if (error.details.limitMeters != null) {
+          rejectLog.limitMeters = error.details.limitMeters;
+        }
+        if (error.details.target != null) {
+          rejectLog.target = error.details.target;
+        }
+      }
+      console.warn('⚠️ [STATUS_UPDATE] Rejected:', rejectLog);
       return res.status(error.statusCode).json({
         success: false,
         error: {
@@ -8744,6 +8636,7 @@ router.post('/confirm-pickup', [
     .isLength({ min: 5, max: 200 })
     .withMessage('Notes must be between 5 and 200 characters')
 ], async (req, res) => {
+  logDriverRequestReceipt(req, res, 'POST /api/driver/confirm-pickup');
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -8761,8 +8654,51 @@ router.post('/confirm-pickup', [
     const { uid } = req.user;
     const { bookingId, location, photoUrl, notes, eventId, timestamp: eventTimestamp } = req.body;
     const db = getFirestore();
-    
-    console.log('📦 [CONFIRM_PICKUP] Confirming pickup for booking:', bookingId, 'driver:', uid);
+
+    const bookingRef = db.collection('bookings').doc(bookingId);
+    const bookingSnap = await bookingRef.get();
+    if (!bookingSnap.exists) {
+      return res.status(404).json({
+        success: false,
+        error: {
+          code: 'BOOKING_NOT_FOUND',
+          message: 'Booking not found'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+    const bookingBeforePickup = bookingSnap.data() || {};
+    if (bookingBeforePickup.sourceType === 'marketplace') {
+      const marketplaceOrderId = bookingBeforePickup.marketplaceOrderId;
+      let orderData = null;
+      if (typeof marketplaceOrderId === 'string' && marketplaceOrderId !== '') {
+        const orderSnap = await db.collection('marketplaceOrders').doc(marketplaceOrderId).get();
+        orderData = orderSnap.exists ? orderSnap.data() : null;
+      }
+      const {
+        assertMarketplacePickupAllowed,
+        recordMarketplaceHandoverAfterPickup
+      } = require('../services/marketplace/marketplacePickupHandover');
+      try {
+        assertMarketplacePickupAllowed({
+          booking: bookingBeforePickup,
+          driverId: uid,
+          order: orderData
+        });
+      } catch (preError) {
+        if (preError && preError.name === 'DriverStatusError') {
+          return res.status(preError.status || 409).json({
+            success: false,
+            error: {
+              code: preError.code || 'INVALID_STATE_TRANSITION',
+              message: preError.message
+            },
+            timestamp: new Date().toISOString()
+          });
+        }
+        throw preError;
+      }
+    }
 
     const statusResult = await driverStatusWorkflowService.updateStatus({
       bookingId,
@@ -8774,6 +8710,19 @@ router.post('/confirm-pickup', [
       eventTimestamp,
       source: 'driver_app'
     });
+
+    if (
+      bookingBeforePickup.sourceType === 'marketplace'
+      && statusResult.status === 'picked_up'
+    ) {
+      const { recordMarketplaceHandoverAfterPickup } = require('../services/marketplace/marketplacePickupHandover');
+      await recordMarketplaceHandoverAfterPickup({
+        bookingId,
+        booking: statusResult.booking || bookingBeforePickup,
+        driverId: uid,
+        marketplaceOrderId: bookingBeforePickup.marketplaceOrderId
+      });
+    }
 
     // ✅ CRITICAL FIX: Update photo status to 'confirmed' when confirming pickup
     // Handle both cases: from 'photo_captured' OR from 'driver_arrived' (in case photo status update failed earlier)
@@ -8806,11 +8755,12 @@ router.post('/confirm-pickup', [
     }
 
     // ✅ CRITICAL FIX: Notify customer about pickup via WebSocket
-    const liveTrackingService = require('../services/liveTrackingService');
-    const io = require('../services/socket').getIO();
-    
-    if (io && statusResult.booking.customerId) {
-      try {
+    try {
+      const liveTrackingService = require('../services/liveTrackingService');
+      const { getSocketIO } = require('../services/socket');
+      const io = getSocketIO();
+
+      if (io && statusResult.booking.customerId) {
         await liveTrackingService.updateBookingStatus(
           bookingId,
           statusResult.status,
@@ -8826,7 +8776,7 @@ router.post('/confirm-pickup', [
             bookingDataOverride: statusResult.booking
           }
         );
-        
+
         io.to(`user:${statusResult.booking.customerId}`).emit('booking_status_update', {
           bookingId: bookingId,
           status: statusResult.status,
@@ -8834,11 +8784,11 @@ router.post('/confirm-pickup', [
           timestamp: new Date().toISOString(),
           updatedBy: uid
         });
-        
+
         console.log(`📤 [CONFIRM_PICKUP] Notified customer ${statusResult.booking.customerId} about pickup confirmation`);
-      } catch (notifyError) {
-        console.error('❌ [CONFIRM_PICKUP] Error notifying customer:', notifyError);
       }
+    } catch (notifyError) {
+      console.warn('⚠️ [CONFIRM_PICKUP] Failed to notify customer via socket:', notifyError);
     }
 
     // ✅ Send push notification to customer about pickup
@@ -9073,11 +9023,12 @@ router.post('/complete-delivery', [
     }
 
     // ✅ CRITICAL FIX: Notify customer about delivery via WebSocket
-    const liveTrackingService = require('../services/liveTrackingService');
-    const io = require('../services/socket').getIO();
-    
-    if (io && statusResult.booking.customerId) {
-      try {
+    try {
+      const liveTrackingService = require('../services/liveTrackingService');
+      const { getSocketIO } = require('../services/socket');
+      const io = getSocketIO();
+
+      if (io && statusResult.booking.customerId) {
         await liveTrackingService.updateBookingStatus(
           bookingId,
           statusResult.status,
@@ -9095,7 +9046,7 @@ router.post('/complete-delivery', [
             bookingDataOverride: statusResult.booking
           }
         );
-        
+
         io.to(`user:${statusResult.booking.customerId}`).emit('booking_status_update', {
           bookingId: bookingId,
           status: statusResult.status,
@@ -9103,16 +9054,15 @@ router.post('/complete-delivery', [
           timestamp: new Date().toISOString(),
           updatedBy: uid
         });
-        
+
         console.log(`📤 [COMPLETE_DELIVERY] Notified customer ${statusResult.booking.customerId} about delivery completion`);
-      } catch (notifyError) {
-        console.error('❌ [COMPLETE_DELIVERY] Error notifying customer:', notifyError);
-        // Don't fail delivery if notification fails
       }
+    } catch (notifyError) {
+      console.warn('⚠️ [COMPLETE_DELIVERY] Failed to notify customer via socket:', notifyError);
     }
 
     // ✅ Send push notification to customer about delivery completion
-    if (statusResult.booking?.customerId) {
+    if (statusResult.booking?.customerId && statusResult.booking.sourceType !== 'marketplace') {
       try {
         const notificationService = require('../services/notificationService');
         await notificationService.notifyCustomerPackageDelivered(statusResult.booking);
@@ -9161,7 +9111,6 @@ router.post('/complete-delivery', [
 
       if (grossOrderAmount > 0) {
         await db.collection('bookings').doc(bookingId).update({
-          status: 'completed',
           driverEarnings: grossOrderAmount,
           totalEarnings: grossOrderAmount,
           earnings: {
@@ -9170,10 +9119,6 @@ router.post('/complete-delivery', [
             totalCollected: grossOrderAmount,
             calculatedAt: earningsTimestamp,
           },
-          completedAt: earningsTimestamp,
-          paymentStatus: 'paid',
-          paymentConfirmed: true,
-          paymentConfirmedAt: earningsTimestamp,
           updatedAt: new Date(),
         });
 
@@ -10267,8 +10212,7 @@ router.get('/bookings/:id/photo-verifications', requireDriver, async (req, res) 
 
     // Get photo verifications for this booking
     const photoVerificationsQuery = db.collection('photoVerifications')
-      .where('bookingId', '==', id)
-      .orderBy('uploadedAt', 'desc');
+      .where('bookingId', '==', id);
 
     const photoVerificationsSnapshot = await photoVerificationsQuery.get();
     const photoVerifications = [];
@@ -10280,6 +10224,40 @@ router.get('/bookings/:id/photo-verifications', requireDriver, async (req, res) 
       });
     });
 
+    const timestampToMillis = value => {
+      if (value instanceof Date) {
+        return Number.isFinite(value.getTime()) ? value.getTime() : null;
+      }
+      if (typeof value === 'number') {
+        return Number.isFinite(value) ? value : null;
+      }
+      if (typeof value === 'string') {
+        const millis = Date.parse(value);
+        return Number.isFinite(millis) ? millis : null;
+      }
+      if (value && typeof value.toMillis === 'function') {
+        const millis = value.toMillis();
+        return Number.isFinite(millis) ? millis : null;
+      }
+      if (value && typeof value._seconds === 'number') {
+        const nanoseconds = typeof value._nanoseconds === 'number' ? value._nanoseconds : 0;
+        const millis = value._seconds * 1000 + nanoseconds / 1000000;
+        return Number.isFinite(millis) ? millis : null;
+      }
+      return null;
+    };
+    const photoTimestamp = photo =>
+      timestampToMillis(photo.uploadedAt) ?? timestampToMillis(photo.createdAt);
+
+    photoVerifications.sort((a, b) => {
+      const aTimestamp = photoTimestamp(a);
+      const bTimestamp = photoTimestamp(b);
+      if (aTimestamp === null) return bTimestamp === null ? 0 : 1;
+      if (bTimestamp === null) return -1;
+      return bTimestamp - aTimestamp;
+    });
+
+    prepareNoStoreResponse(req, res);
     res.status(200).json({
       success: true,
       message: 'Photo verifications retrieved successfully',
@@ -10929,57 +10907,7 @@ router.get('/documents/status', requireDriver, documentStatusRateLimit, document
 
     const userData = userDoc.data();
     
-    // ✅ CRITICAL FIX: Get documents from Firebase Storage instead of Firestore
-    const bucket = getStorage().bucket();
-    const [files] = await bucket.getFiles({
-      prefix: `drivers/${uid}/documents/`,
-    });
-
-    const documents = {};
-    const documentFiles = {};
-
-    // Group files by document type
-    for (const file of files) {
-      try {
-        const pathParts = file.name.split('/');
-        const documentType = pathParts[pathParts.length - 2];
-        
-        if (!documentFiles[documentType]) {
-          documentFiles[documentType] = [];
-        }
-        
-        const [downloadURL] = await file.getSignedUrl({
-          action: 'read',
-          expires: '03-01-2500'
-        });
-
-        const [metadata] = await file.getMetadata();
-        
-        documentFiles[documentType].push({
-          fileName: file.name.split('/').pop(),
-          filePath: file.name,
-          downloadURL: downloadURL,
-          size: metadata.size,
-          uploadedAt: metadata.timeCreated,
-          contentType: metadata.contentType,
-          customMetadata: metadata.customMetadata || {}
-        });
-      } catch (fileError) {
-        console.error(`❌ [DOC_STATUS] Error processing file ${file.name}:`, fileError);
-      }
-    }
-
-    // Select the latest file for each document type
-    for (const [documentType, files] of Object.entries(documentFiles)) {
-      if (files.length > 0) {
-        const sortedFiles = files.sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
-        documents[documentType] = sortedFiles[0];
-        
-        if (files.length > 1) {
-          console.warn(`⚠️ [DOC_STATUS] Multiple files found for ${documentType}: ${files.length} files. Using latest: ${sortedFiles[0].fileName}`);
-        }
-      }
-    }
+    const documents = await listLatestDriverKycDocumentsFromStorage(uid);
 
     const verificationStatus = userData.driver?.verificationStatus || 'pending';
 
@@ -11356,68 +11284,18 @@ router.post('/documents/request-verification', requireDriver, async (req, res) =
       });
     }
     
-    // ✅ CRITICAL FIX: Check Firebase Storage instead of Firestore
-    const bucket = getStorage().bucket();
-    const [files] = await bucket.getFiles({
-      prefix: `drivers/${uid}/documents/`,
-    });
-
-    const documents = {};
-    const documentFiles = {};
-
-    // Group files by document type
-    for (const file of files) {
-      try {
-        const pathParts = file.name.split('/');
-        const documentType = pathParts[pathParts.length - 2];
-        
-        if (!documentFiles[documentType]) {
-          documentFiles[documentType] = [];
-        }
-        
-        const [downloadURL] = await file.getSignedUrl({
-          action: 'read',
-          expires: '03-01-2500'
-        });
-
-        const [metadata] = await file.getMetadata();
-        
-        documentFiles[documentType].push({
-          fileName: file.name.split('/').pop(),
-          filePath: file.name,
-          downloadURL: downloadURL,
-          size: metadata.size,
-          uploadedAt: metadata.timeCreated,
-          contentType: metadata.contentType,
-          customMetadata: metadata.customMetadata || {}
-        });
-      } catch (fileError) {
-        console.error(`❌ [VERIFICATION_REQUEST] Error processing file ${file.name}:`, fileError);
-      }
-    }
-
-    // Select the latest file for each document type
-    for (const [documentType, files] of Object.entries(documentFiles)) {
-      if (files.length > 0) {
-        const sortedFiles = files.sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
-        documents[documentType] = sortedFiles[0];
-        
-        if (files.length > 1) {
-          console.warn(`⚠️ [VERIFICATION_REQUEST] Multiple files found for ${documentType}: ${files.length} files. Using latest: ${sortedFiles[0].fileName}`);
-        }
-      }
-    }
+    const documents = await listLatestDriverKycDocumentsFromStorage(uid);
 
     // Check if all required documents are uploaded
     const requiredDocuments = ['driving_license', 'profile_photo', 'aadhaar_card', 'bike_insurance', 'rc_book'];
     
     const uploadedDocuments = requiredDocuments.filter(docType => {
-      return documents[docType]?.downloadURL;
+      return documents[docType]?.downloadURL || documents[docType]?.filePath;
     });
 
     if (uploadedDocuments.length !== requiredDocuments.length) {
       const missingDocuments = requiredDocuments.filter(docType => {
-        return !documents[docType]?.downloadURL;
+        return !documents[docType]?.downloadURL && !documents[docType]?.filePath;
       });
       
       return res.status(400).json({
@@ -11566,7 +11444,6 @@ router.post('/documents/request-verification', requireDriver, async (req, res) =
       driverPhone: driverPhone, // ✅ Already validated above - never undefined
       documents: {
         drivingLicense: {
-          downloadURL: documents.driving_license?.downloadURL || '',
           fileName: documents.driving_license?.fileName || '',
           filePath: documents.driving_license?.filePath || '',
           verificationStatus: 'pending',
@@ -11574,7 +11451,6 @@ router.post('/documents/request-verification', requireDriver, async (req, res) =
           verified: false
         },
         aadhaarCard: {
-          downloadURL: documents.aadhaar_card?.downloadURL || '',
           fileName: documents.aadhaar_card?.fileName || '',
           filePath: documents.aadhaar_card?.filePath || '',
           verificationStatus: 'pending',
@@ -11582,7 +11458,6 @@ router.post('/documents/request-verification', requireDriver, async (req, res) =
           verified: false
         },
         bikeInsurance: {
-          downloadURL: documents.bike_insurance?.downloadURL || '',
           fileName: documents.bike_insurance?.fileName || '',
           filePath: documents.bike_insurance?.filePath || '',
           verificationStatus: 'pending',
@@ -11590,7 +11465,6 @@ router.post('/documents/request-verification', requireDriver, async (req, res) =
           verified: false
         },
         rcBook: {
-          downloadURL: documents.rc_book?.downloadURL || '',
           fileName: documents.rc_book?.fileName || '',
           filePath: documents.rc_book?.filePath || '',
           verificationStatus: 'pending',
@@ -11598,7 +11472,6 @@ router.post('/documents/request-verification', requireDriver, async (req, res) =
           verified: false
         },
         profilePhoto: {
-          downloadURL: documents.profile_photo?.downloadURL || '',
           fileName: documents.profile_photo?.fileName || '',
           filePath: documents.profile_photo?.filePath || '',
           verificationStatus: 'pending',
@@ -11681,12 +11554,13 @@ router.get('/documents/verification-history', requireDriver, async (req, res) =>
     const verificationRequestsSnapshot = await verificationRequestsQuery.get();
     const verificationRequests = [];
 
-    verificationRequestsSnapshot.forEach(doc => {
-      verificationRequests.push({
-        id: doc.id,
-        ...doc.data()
-      });
-    });
+    for (const doc of verificationRequestsSnapshot.docs) {
+      const row = { id: doc.id, ...doc.data() };
+      if (row.documents && typeof row.documents === 'object') {
+        row.documents = await presentDriverKycDocumentMap(row.documents);
+      }
+      verificationRequests.push(row);
+    }
 
     // Get total count
     const totalQuery = db.collection('documentVerificationRequests')
@@ -11807,9 +11681,27 @@ router.post('/tracking/start', [
       });
     }
 
-    // Create or update trip tracking record
+    if (['cancelled', 'completed', 'delivered'].includes(bookingData.status)) {
+      return res.status(200).json({
+        success: true,
+        message: 'Trip tracking not started for terminal booking',
+        data: {
+          tripId: bookingId,
+          trackingData: null,
+          isActive: false,
+          skipped: true
+        }
+      });
+    }
+
+    // Create or reactivate trip tracking without replacing an existing trip history.
     const tripTrackingRef = db.collection('tripTracking').doc(bookingId);
-    const tripTrackingData = {
+    const existingTripTrackingDoc = await tripTrackingRef.get();
+    const existingTripTrackingData = existingTripTrackingDoc.exists
+      ? existingTripTrackingDoc.data() || {}
+      : null;
+    const now = new Date();
+    const tripTrackingDefaults = {
       tripId: bookingId,
       bookingId: bookingId,
       driverId: uid,
@@ -11817,7 +11709,7 @@ router.post('/tracking/start', [
       currentStatus: bookingData.status,
       currentLocation: {
         ...initialLocation,
-        timestamp: new Date()
+        timestamp: now
       },
       route: {
         pickup: bookingData.pickup?.coordinates,
@@ -11829,34 +11721,49 @@ router.post('/tracking/start', [
       trackingHistory: [{
         location: initialLocation,
         status: bookingData.status,
-        timestamp: new Date()
+        timestamp: now
       }],
-      isActive: true,
-      startedAt: new Date(),
-      lastUpdated: new Date(),
-      createdAt: new Date(),
-      updatedAt: new Date()
+      startedAt: bookingData.tracking?.startedAt || now,
+      lastUpdated: now,
+      createdAt: now,
+      updatedAt: now
     };
 
-    await tripTrackingRef.set(tripTrackingData);
+    const tripTrackingPatch = { isActive: true };
+    const tripTrackingData = { ...(existingTripTrackingData || {}), isActive: true };
+    Object.keys(tripTrackingDefaults).forEach((field) => {
+      if (!existingTripTrackingData || existingTripTrackingData[field] === undefined) {
+        tripTrackingPatch[field] = tripTrackingDefaults[field];
+        tripTrackingData[field] = tripTrackingDefaults[field];
+      }
+    });
+
+    if (existingTripTrackingDoc.exists) {
+      await tripTrackingRef.set(tripTrackingPatch, { merge: true });
+    } else {
+      await tripTrackingRef.set(tripTrackingData);
+    }
 
     // Update driver location
     await db.collection('driverLocations').doc(uid).update({
       currentTripId: bookingId,
       currentLocation: {
         ...initialLocation,
-        timestamp: new Date()
+        timestamp: now
       },
-      lastUpdated: new Date()
+      lastUpdated: now
     });
 
     // Update booking with tracking info
-    await bookingRef.update({
+    const bookingTrackingUpdate = {
       'tracking.isActive': true,
-      'tracking.startedAt': new Date(),
       'tracking.currentLocation': initialLocation,
-      updatedAt: new Date()
-    });
+      updatedAt: now
+    };
+    if (!bookingData.tracking?.startedAt) {
+      bookingTrackingUpdate['tracking.startedAt'] = tripTrackingData.startedAt;
+    }
+    await bookingRef.update(bookingTrackingUpdate);
 
     res.status(200).json({
       success: true,
@@ -12013,257 +11920,16 @@ router.post('/tracking/stop', [
 
 /**
  * @route   POST /api/driver/bookings/:id/payment
- * @desc    Collect payment from customer
+ * @desc    DEPRECATED — use POST /api/driver/bookings/:id/confirm-payment
  * @access  Private (Driver only)
  */
-router.post('/bookings/:id/payment', [
-  requireDriver,
-  body('amount')
-    .isNumeric()
-    .withMessage('Amount must be a number'),
-  body('paymentMethod')
-    .isIn(['cash', 'upi'])
-    .withMessage('Payment method must be cash or upi'),
-  body('collectedAt')
-    .isISO8601()
-    .withMessage('Collected at must be a valid date')
-], async (req, res) => {
-  try {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'VALIDATION_ERROR',
-          message: 'Validation failed',
-          details: errors.array()
-        },
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    const { uid } = req.user;
-    const { id } = req.params;
-    const { amount, paymentMethod, collectedAt } = req.body;
-    const db = getFirestore();
-
-    // Get booking details
-    const bookingRef = db.collection('bookings').doc(id);
-    const bookingDoc = await bookingRef.get();
-
-    if (!bookingDoc.exists) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          code: 'BOOKING_NOT_FOUND',
-          message: 'Booking not found',
-          details: 'The specified booking does not exist'
-        },
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    const bookingData = bookingDoc.data();
-
-    // Verify driver is assigned to this booking
-    if (bookingData.driverId !== uid) {
-      return res.status(403).json({
-        success: false,
-        error: {
-          code: 'ACCESS_DENIED',
-          message: 'Access denied',
-          details: 'You can only collect payment for your assigned bookings'
-        },
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    // Verify booking is in correct status for payment collection
-    if (!['delivered', 'payment_pending'].includes(bookingData.status)) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_STATUS',
-          message: 'Invalid booking status',
-          details: 'Payment can only be collected for delivered bookings'
-        },
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    const currentTime = new Date();
-
-    // Update booking with payment information
-    const updateData = {
-      status: 'completed',
-      payment: {
-        amount: parseFloat(amount),
-        method: paymentMethod,
-        collectedAt: new Date(collectedAt),
-        collectedBy: uid,
-        status: 'collected'
-      },
-      'timing.completedAt': currentTime,
-      updatedAt: currentTime
-    };
-
-    await bookingRef.update(updateData);
-
-        // Deduct commission from driver points wallet
-        try {
-          const pointsService = require('../services/walletService');
-          const fareCalculationService = require('../services/fareCalculationService');
-          
-          const exactDistanceKm = bookingData.distance?.total || 0;
-          const tripFare = parseFloat(amount);
-          
-          if (tripFare > 0 && exactDistanceKm > 0) {
-            console.log(`💰 Deducting commission from points for payment collection: Fare ₹${tripFare}`);
-            
-            // Calculate commission based on fare amount (not raw distance)
-            // Use the same fare calculation logic to ensure consistency
-            const fareBreakdown = fareCalculationService.calculateFare(exactDistanceKm);
-            const commissionAmount = fareBreakdown.commission; // This is now in points
-            const roundedDistanceKm = fareBreakdown.roundedDistanceKm;
-            
-            console.log(`📊 Fare breakdown: ${exactDistanceKm}km → ${roundedDistanceKm}km → ₹${tripFare} → Commission ${commissionAmount} points`);
-            
-            // Prepare trip details for commission transaction
-            const tripDetails = {
-              pickupLocation: bookingData.pickup || {},
-              dropoffLocation: bookingData.dropoff || {},
-              tripFare: tripFare,
-              exactDistanceKm: exactDistanceKm,
-              roundedDistanceKm: roundedDistanceKm
-            };
-            
-            // Deduct commission from driver points wallet
-            const commissionResult = await pointsService.deductPoints(
-              uid,
-              id,
-              roundedDistanceKm, // Use rounded distance for commission calculation
-              commissionAmount, // Points to deduct
-              tripDetails
-            );
-            
-            if (commissionResult.success) {
-              console.log(`✅ Commission deducted from points: ${commissionAmount} points for ${roundedDistanceKm}km (fare: ₹${tripFare})`);
-            } else {
-              console.error('❌ Commission deduction from points failed:', commissionResult.error);
-            }
-          }
-        } catch (commissionError) {
-          console.error('❌ Error processing commission from points:', commissionError);
-        }
-
-    // Update driver earnings
-    const driverRef = db.collection('users').doc(uid);
-    const driverDoc = await driverRef.get();
-    
-    if (driverDoc.exists) {
-      const driverData = driverDoc.data();
-      const currentEarnings = resolveDriverTotalEarnings(driverData.driver || {});
-      // CORRECT: Driver gets full fare, commission deducted from points wallet
-      const tripEarnings = parseFloat(amount); // Full fare amount
-
-      await driverRef.update({
-        'driver.totalEarnings': currentEarnings + tripEarnings,
-        'driver.totalTrips': (driverData.driver?.totalTrips || 0) + 1,
-        updatedAt: currentTime
-      });
-    }
-
-    // Create payment record
-    const paymentRecord = {
-      bookingId: id,
-      driverId: uid,
-      customerId: bookingData.customerId,
-      amount: parseFloat(amount),
-      method: paymentMethod,
-      collectedAt: new Date(collectedAt),
-      status: 'collected',
-      createdAt: currentTime,
-      updatedAt: currentTime
-    };
-
-    await db.collection('payments').add(paymentRecord);
-
-    res.status(200).json({
-      success: true,
-      message: 'Payment collected successfully',
-      data: {
-        bookingId: id,
-        amount: parseFloat(amount),
-        method: paymentMethod,
-        collectedAt: new Date(collectedAt),
-        status: 'collected'
-      },
-      timestamp: new Date().toISOString()
-    });
-
-  } catch (error) {
-    console.error('Error collecting payment:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'PAYMENT_COLLECTION_ERROR',
-        message: 'Failed to collect payment',
-        details: 'An error occurred while collecting payment'
-      },
-      timestamp: new Date().toISOString()
-    });
-  }
-});
-
-/**
- * @route   GET /api/driver/availability
- * @desc    Get current driver availability status
- * @access  Private (Driver only)
- */
-router.get('/availability', requireDriver, async (req, res) => {
-  try {
-    const { uid } = req.user;
-    const db = getFirestore();
-    
-    const userDoc = await db.collection('users').doc(uid).get();
-    
-    if (!userDoc.exists) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          code: 'DRIVER_NOT_FOUND',
-          message: 'Driver not found'
-        },
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    const userData = userDoc.data();
-    
-    res.status(200).json({
-      success: true,
-      data: {
-        isOnline: userData.isOnline || false,
-        isAvailable: userData.isAvailable || false,
-        status: userData.status || 'offline',
-        lastSeen: userData.lastSeen || null,
-        currentLocation: userData.currentLocation || null
-      },
-      timestamp: new Date().toISOString()
-    });
-
-  } catch (error) {
-    console.error('Error getting driver availability:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'GET_AVAILABILITY_ERROR',
-        message: 'Failed to get driver availability',
-        details: error.message
-      },
-      timestamp: new Date().toISOString()
-    });
-  }
+router.post('/bookings/:id/payment', requireDriver, async (req, res) => {
+  logDeprecatedDriverRouteHit('POST /api/driver/bookings/:id/payment', req);
+  return respondDeprecatedDriverRoute(res, {
+    message: 'Legacy payment collection endpoint removed',
+    details: 'Use confirm-payment for money collection and completion state transitions.',
+    replacement: 'POST /api/driver/bookings/:id/confirm-payment'
+  });
 });
 
 // ❌ REMOVED: Duplicate accept booking route (replaced by comprehensive version at line 2600)
@@ -13149,7 +12815,7 @@ router.get('/documents/:type/download', requireDriver, async (req, res) => {
     const documents = userData.driver?.documents || {};
     const document = documents[type];
     
-    if (!document || !document.url) {
+    if (!document || (!document.url && !document.filePath && !document.downloadURL)) {
       return res.status(404).json({
         success: false,
         error: {
@@ -13161,11 +12827,29 @@ router.get('/documents/:type/download', requireDriver, async (req, res) => {
       });
     }
 
+    const resolved = await resolveDriverKycReadUrl({
+      filePath: document.filePath,
+      url: document.url,
+      downloadURL: document.downloadURL
+    });
+
+    if (!resolved.url) {
+      return res.status(404).json({
+        success: false,
+        error: {
+          code: 'DOCUMENT_URL_UNAVAILABLE',
+          message: 'Document URL unavailable',
+          details: 'Could not resolve a download URL for this document'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
     // Get document metadata
     const documentInfo = {
       type: type,
       displayName: getDocumentDisplayName(type),
-      url: document.url,
+      url: resolved.url,
       number: document.number || '',
       uploadedAt: document.uploadedAt?.toDate?.()?.toISOString() || document.uploadedAt || '',
       status: document.status || document.verificationStatus || 'pending',
@@ -13179,8 +12863,8 @@ router.get('/documents/:type/download', requireDriver, async (req, res) => {
       message: 'Document download info retrieved successfully',
       data: {
         document: documentInfo,
-        downloadUrl: document.url, // Firebase Storage URL - accessible directly
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() // 24 hours
+        downloadUrl: resolved.url,
+        expiresAt: resolved.signedUrlExpiresAt || null
       },
       timestamp: new Date().toISOString()
     });
@@ -13230,22 +12914,35 @@ router.get('/documents/download-all', requireDriver, async (req, res) => {
     
     const documentTypes = ['drivingLicense', 'profilePhoto', 'aadhaarCard', 'bikeInsurance', 'rcBook'];
     const downloadableDocuments = [];
-    
-    documentTypes.forEach(type => {
+    let latestExpiresAt = null;
+
+    for (const type of documentTypes) {
       const document = documents[type];
-      if (document && document.url) {
-        downloadableDocuments.push({
-          type: type,
-          displayName: getDocumentDisplayName(type),
-          url: document.url,
-          number: document.number || '',
-          uploadedAt: document.uploadedAt?.toDate?.()?.toISOString() || document.uploadedAt || '',
-          status: document.status || document.verificationStatus || 'pending',
-          fileSize: document.fileSize || null,
-          lastModified: document.lastModified || document.uploadedAt
-        });
+      if (!document || (!document.url && !document.filePath && !document.downloadURL)) {
+        continue;
       }
-    });
+      const resolved = await resolveDriverKycReadUrl({
+        filePath: document.filePath,
+        url: document.url,
+        downloadURL: document.downloadURL
+      });
+      if (!resolved.url) {
+        continue;
+      }
+      if (resolved.signedUrlExpiresAt) {
+        latestExpiresAt = resolved.signedUrlExpiresAt;
+      }
+      downloadableDocuments.push({
+        type: type,
+        displayName: getDocumentDisplayName(type),
+        url: resolved.url,
+        number: document.number || '',
+        uploadedAt: document.uploadedAt?.toDate?.()?.toISOString() || document.uploadedAt || '',
+        status: document.status || document.verificationStatus || 'pending',
+        fileSize: document.fileSize || null,
+        lastModified: document.lastModified || document.uploadedAt
+      });
+    }
 
     res.status(200).json({
       success: true,
@@ -13253,7 +12950,7 @@ router.get('/documents/download-all', requireDriver, async (req, res) => {
       data: {
         documents: downloadableDocuments,
         totalDocuments: downloadableDocuments.length,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() // 24 hours
+        expiresAt: latestExpiresAt
       },
       timestamp: new Date().toISOString()
     });
@@ -13283,58 +12980,10 @@ router.get('/documents/download-all', requireDriver, async (req, res) => {
  * 
  * Validates webhook signature for security.
  */
-router.post('/webhooks/razorpay-payment', async (req, res) => {
-  try {
-    // ✅ Log ALL webhook requests for debugging
-    const signature = req.headers['x-razorpay-signature'];
-    const event = req.body?.event;
-    const referenceId = req.body?.payload?.payment_link?.entity?.reference_id || req.body?.payload?.payment?.entity?.notes?.transactionId;
-
-    console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-    console.log('📩 [RAZORPAY_WEBHOOK] ⚠️ WEBHOOK RECEIVED');
-    console.log('   Event:', event);
-    console.log('   Signature present:', !!signature);
-    console.log('   Reference ID:', referenceId || 'not found');
-    console.log('   Header keys:', Object.keys(req.headers || {}));
-    console.log('   Full body keys:', Object.keys(req.body || {}));
-    console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-
-    // ✅ Use razorpayService which handles BOTH Orders API and Payment Links webhooks
-    const razorpayService = require('../services/razorpayService');
-
-    // Get event type and payload
-    const eventType = req.body.event;
-    const payload = req.body.payload;
-
-    if (!eventType || !payload) {
-      console.warn('⚠️ [RAZORPAY_WEBHOOK] Invalid webhook format - missing event or payload');
-      return res.status(400).json({
-        success: false,
-        error: { code: 'INVALID_WEBHOOK', message: 'Invalid webhook format' }
-      });
-    }
-
-    // ✅ Process webhook with razorpayService (handles both Payment Links and Orders API)
-    const result = await razorpayService.handlePaymentCallback(req.body, signature);
-
-    if (result.success) {
-      console.log('✅ [RAZORPAY_WEBHOOK] Webhook processed successfully');
-      console.log('   Message:', result.message);
-      return res.status(200).json({ success: true, message: result.message });
-    } else {
-      console.warn('⚠️ [RAZORPAY_WEBHOOK] Webhook processing failed:', result.error);
-      return res.status(200).json({ success: true, message: 'Webhook acknowledged but processing failed' }); // Return 200 anyway
-    }
-
-  } catch (error) {
-    console.error('❌ [RAZORPAY_WEBHOOK] Webhook error:', {
-      message: error.message,
-      stack: error.stack,
-      fullError: error
-    });
-    // Return 200 to prevent Razorpay from retrying and spamming logs
-    res.status(200).json({ success: true, message: 'Webhook received and acknowledged' });
-  }
+router.post('/webhooks/razorpay-payment', (req, res) => {
+  const razorpayService = require('../services/razorpayService');
+  const { handleRazorpayWebhookHttpRequest } = require('../utils/razorpayWebhook');
+  return handleRazorpayWebhookHttpRequest(req, res, razorpayService);
 });
 
 module.exports = router;

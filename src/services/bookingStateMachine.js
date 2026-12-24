@@ -47,6 +47,30 @@ class BookingStateMachine {
     };
   }
 
+  toDate(value) {
+    if (!value) {
+      return null;
+    }
+    if (typeof value.toDate === 'function') {
+      return value.toDate();
+    }
+    if (value instanceof Date) {
+      return value;
+    }
+    const parsed = new Date(value);
+    if (Number.isNaN(parsed.getTime())) {
+      return null;
+    }
+    return parsed;
+  }
+
+  /**
+   * List valid target states from a current booking state.
+   */
+  getAllowedTransitions(currentState) {
+    return [...(this.stateTransitions[currentState] || [])];
+  }
+
   /**
    * Validate state transition
    * @param {string} currentState - Current booking state
@@ -103,7 +127,7 @@ class BookingStateMachine {
    * @returns {Promise<Object>} Transition result
    */
   async transitionBooking(bookingId, newState, updateData = {}, context = {}) {
-    return errorHandlingService.executeTransactionWithRetry(async (transaction) => {
+    const result = await errorHandlingService.executeTransactionWithRetry(async (transaction) => {
       // Get current booking state
       const bookingRef = this.db.collection('bookings').doc(bookingId);
       const bookingDoc = await transaction.get(bookingRef);
@@ -138,7 +162,7 @@ class BookingStateMachine {
         updatedBy: context.userId || 'system',
         userType: context.userType || 'system',
         timestamp: new Date(),
-        eventTimestamp: context.eventTimestamp ? new Date(context.eventTimestamp) : new Date(),
+        eventTimestamp: this.toDate(context.eventTimestamp) || new Date(),
         updateData: stateUpdateData,
         context
       };
@@ -172,6 +196,17 @@ class BookingStateMachine {
     }, {
       context: `Booking state transition: ${bookingId} -> ${newState}`
     });
+
+    if (newState === 'cancelled') {
+      const { releaseBookingTrackingResources } = require('./releaseBookingTrackingResources');
+      await releaseBookingTrackingResources({
+        bookingId,
+        driverId: context.driverId || null,
+        db: this.db
+      });
+    }
+
+    return result;
   }
 
   /**

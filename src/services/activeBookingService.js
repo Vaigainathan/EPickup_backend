@@ -1,4 +1,5 @@
 const { getFirestore } = require('firebase-admin/firestore');
+const { withParcelSource } = require('./parcelSourceFilter');
 
 /**
  * Active Booking Service - Industry Standard Customer Order Management
@@ -37,14 +38,11 @@ class ActiveBookingService {
         this.db = this.getDb();
       }
       
-      // ✅ Use shared constants for consistency
-      const { ACTIVE_BOOKING_STATUSES } = require('../constants/bookingStatuses');
-      // Note: 'at_dropoff' is not in standard statuses, using ACTIVE_BOOKING_STATUSES
-      const activeStatuses = [...ACTIVE_BOOKING_STATUSES, 'at_dropoff']; // Include at_dropoff if needed
+      const { CUSTOMER_PARCEL_BLOCKING_STATUSES } = require('../constants/bookingStatuses');
 
-      const activeBookingsSnapshot = await this.db.collection('bookings')
+      const activeBookingsSnapshot = await withParcelSource(this.db.collection('bookings')
         .where('customerId', '==', customerId)
-        .where('status', 'in', activeStatuses)
+        .where('status', 'in', CUSTOMER_PARCEL_BLOCKING_STATUSES))
         .limit(1)
         .get();
 
@@ -84,9 +82,9 @@ class ActiveBookingService {
         // ✅ Use shared constants for consistency
         const { ACTIVE_BOOKING_STATUSES } = require('../constants/bookingStatuses');
         const activeStatuses = [...ACTIVE_BOOKING_STATUSES, 'at_dropoff']; // Include at_dropoff if needed
-        const activeBookingsQuery = this.db.collection('bookings')
+        const activeBookingsQuery = withParcelSource(this.db.collection('bookings')
           .where('customerId', '==', customerId)
-          .where('status', 'in', activeStatuses)
+          .where('status', 'in', activeStatuses))
           .limit(1);
 
         const activeBookingsSnapshot = await transaction.get(activeBookingsQuery);
@@ -102,6 +100,7 @@ class ActiveBookingService {
           ...bookingData,
           id: bookingRef.id,
           status: 'pending',
+          sourceType: 'parcel',
           createdAt: new Date(),
           updatedAt: new Date()
         };
@@ -133,27 +132,36 @@ class ActiveBookingService {
    * ✅ ZOMATO STANDARD: Proper cleanup when canceling active booking
    */
   async cancelActiveBooking(customerId, reason = 'Cancelled by customer') {
+    const db = this.getDb();
+    this.db = db;
     try {
-      const result = await this.db.runTransaction(async (transaction) => {
-        // Find active booking
-        // ✅ Use shared constants for consistency
-        const { ACTIVE_BOOKING_STATUSES } = require('../constants/bookingStatuses');
-        const activeStatuses = [...ACTIVE_BOOKING_STATUSES, 'at_dropoff']; // Include at_dropoff if needed
-        const activeBookingsQuery = this.db.collection('bookings')
+      const result = await db.runTransaction(async (transaction) => {
+        const { CUSTOMER_PARCEL_BLOCKING_STATUSES, planCustomerActiveCancel } = require('../constants/bookingStatuses');
+        const activeBookingsQuery = withParcelSource(db.collection('bookings')
           .where('customerId', '==', customerId)
-          .where('status', 'in', activeStatuses)
+          .where('status', 'in', CUSTOMER_PARCEL_BLOCKING_STATUSES))
           .limit(1);
 
         const activeBookingsSnapshot = await transaction.get(activeBookingsQuery);
 
         if (activeBookingsSnapshot.empty) {
-          throw new Error('NO_ACTIVE_BOOKING');
+          return { success: false, outcome: 'not_blocking' };
         }
 
         const bookingDoc = activeBookingsSnapshot.docs[0];
         const bookingData = bookingDoc.data();
+        const plan = planCustomerActiveCancel(bookingData.status);
+        if (plan.action !== 'cancel') {
+          return { success: false, outcome: 'refuse', refusal: plan.refusal };
+        }
 
-        // Update booking status
+        let driverRef = null;
+        let driverSnap = null;
+        if (bookingData.driverId) {
+          driverRef = this.db.collection('users').doc(bookingData.driverId);
+          driverSnap = await transaction.get(driverRef);
+        }
+
         transaction.update(bookingDoc.ref, {
           status: 'cancelled',
           cancelledAt: new Date(),
@@ -161,24 +169,54 @@ class ActiveBookingService {
           updatedAt: new Date()
         });
 
-        // If driver was assigned, update driver status
-        if (bookingData.driverId) {
-          const driverRef = this.db.collection('users').doc(bookingData.driverId);
-          transaction.update(driverRef, {
-            'driver.isAvailable': true,
-            'driver.currentBookingId': null,
-            updatedAt: new Date()
-          });
+        if (driverRef && driverSnap) {
+          const { applyDriverReleaseInTransaction } = require('./releaseDriverOnBookingCancel');
+          applyDriverReleaseInTransaction(
+            transaction,
+            driverRef,
+            driverSnap,
+            bookingDoc.id
+          );
         }
+
+        const notifiedDrivers = Array.isArray(bookingData.notifiedDrivers)
+          ? [...new Set(bookingData.notifiedDrivers)]
+          : [];
 
         return {
           success: true,
           bookingId: bookingDoc.id,
-          previousStatus: bookingData.status
+          previousStatus: bookingData.status,
+          driverId: bookingData.driverId || null,
+          notifiedDrivers
         };
       });
 
-      console.log(`✅ [ActiveBookingService] Cancelled active booking for customer ${customerId}`);
+      if (result.success) {
+        const { releaseBookingTrackingResources } = require('./releaseBookingTrackingResources');
+        await releaseBookingTrackingResources({
+          bookingId: result.bookingId,
+          db
+        });
+
+        if (!result.driverId && result.notifiedDrivers?.length > 0) {
+          const { notifyOfferedDriversBookingCancelled } = require('./notifyOfferedDriversBookingCancelled');
+          void notifyOfferedDriversBookingCancelled(
+            result.bookingId,
+            result.notifiedDrivers,
+            reason,
+            customerId,
+            { db, skipDriverId: result.driverId }
+          ).catch((offerNotifyError) => {
+            console.error(
+              '⚠️ [ActiveBookingService] Offered driver cancel notify failed:',
+              offerNotifyError?.message
+            );
+          });
+        }
+
+        console.log(`✅ [ActiveBookingService] Cancelled active booking for customer ${customerId}`);
+      }
       return result;
 
     } catch (error) {

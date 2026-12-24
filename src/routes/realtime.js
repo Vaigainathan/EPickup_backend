@@ -4,6 +4,7 @@ const socketService = require('../services/socket');
 const driverAssignmentService = require('../services/driverAssignmentService');
 const notificationService = require('../services/notificationService');
 const { requireRole } = require('../middleware/auth');
+const { userRateLimiter } = require('../middleware/userRateLimiter');
 const { body, validationResult } = require('express-validator');
 
 /**
@@ -43,6 +44,7 @@ router.get('/status', async (req, res) => {
  */
 router.get('/booking/:bookingId/driver-location', [
   requireRole(['customer']),
+  userRateLimiter({ windowMs: 60 * 1000, max: 30, name: 'driver-location' }),
 ], async (req, res) => {
   try {
     const { bookingId } = req.params;
@@ -485,6 +487,20 @@ router.post('/test/simulate', [
   body('payload').optional().isObject()
 ], async (req, res) => {
   try {
+    if (
+      process.env.NODE_ENV === 'production' &&
+      process.env.ENABLE_REALTIME_TEST_SIMULATE !== 'true'
+    ) {
+      return res.status(404).json({
+        success: false,
+        error: {
+          code: 'SIMULATE_DISABLED',
+          message: 'Realtime test simulate is disabled in this environment',
+          details: 'Set ENABLE_REALTIME_TEST_SIMULATE=true in non-production or staging only.'
+        }
+      });
+    }
+
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
       return res.status(400).json({

@@ -2,14 +2,105 @@ const express = require('express');
 const admin = require('firebase-admin');
 const { getFirestore } = require('firebase-admin/firestore');
 const { getStorage } = require('../services/firebase');
+const { releaseBookingTrackingResources } = require('../services/releaseBookingTrackingResources');
 const verificationService = require('../services/verificationService');
+const {
+  listLatestDriverKycDocumentsFromStorage,
+  presentDriverKycDocumentMapEntry,
+  isDriverKycDocumentPresent
+} = require('../services/driverKycDocumentUrlService');
 const walletService = require('../services/walletService');
 const { sanitizeInput, validateEmail, checkValidation } = require('../middleware/validation');
-const { requireAdmin } = require('../middleware/auth');
+const { requireAdminRole } = require('../middleware/auth');
+const {
+  getAllowedAdminTransitions,
+  adminUpdateBookingStatus,
+  adminIntervene,
+  AdminInterventionError
+} = require('../services/admin/adminBookingInterventionService');
+const { requireStagingFirebaseProject } = require('../middleware/stagingFirebaseProject');
+const adminStaffService = require('../services/adminStaffService');
+const { createAdminStaff, disableAdminStaff } = adminStaffService;
+const adminSupportTicketService = require('../services/admin/adminSupportTicketService');
+const adminEmergencyAlertService = require('../services/admin/adminEmergencyAlertService');
+const { ADMIN_ROLES, isAdminRole } = require('../constants/adminRoles');
+const {
+  resolveBookingSourceType,
+  matchesSourceTypeFilter,
+  resolveBookingFareTotal,
+  canExpressSourceTypeInFirestore
+} = require('../utils/bookingSourceType');
+const {
+  fetchDashboardCounts,
+  ADMIN_LIST_ACTIVE_BOOKING_STATUSES,
+  buildAdminDriversFilterQuery,
+  buildAdminBookingsFilterQuery,
+  firestoreCount
+} = require('../services/admin/adminDashboardCountsService');
 const router = express.Router();
 
 // Apply input sanitization to all admin routes
 router.use(sanitizeInput);
+
+const superAdminOnly = requireAdminRole(['super_admin']);
+const superAdminBookingControl = requireAdminRole(['super_admin']);
+
+function respondAdminInterventionError(res, error, fallbackCode) {
+  if (error instanceof AdminInterventionError) {
+    return res.status(error.status).json({
+      success: false,
+      error: {
+        code: error.code,
+        message: error.message,
+        details: error.details
+      },
+      timestamp: new Date().toISOString()
+    });
+  }
+  console.error(fallbackCode, error);
+  return res.status(500).json({
+    success: false,
+    error: {
+      code: fallbackCode,
+      message: error.message || 'Request failed',
+      details: error.message
+    },
+    timestamp: new Date().toISOString()
+  });
+}
+
+const SUPER_ADMIN_PREFIXES = [
+  '/admins',
+  '/users',
+  '/settings',
+  '/revenue',
+  '/wallet/revenue',
+  '/wallet/audit-log',
+  '/wallet/transactions',
+  '/wallet/verify-payment',
+  '/analytics/revenue',
+  '/system/backup',
+  '/system/restore',
+  '/system/restart',
+  '/system/clear-cache',
+  '/system/backups',
+  '/email-verification'
+];
+SUPER_ADMIN_PREFIXES.forEach((prefix) => {
+  router.use(prefix, superAdminOnly);
+});
+
+router.use((req, res, next) => {
+  if (req.method === 'GET' && req.path === '/analytics') {
+    return superAdminOnly(req, res, next);
+  }
+  return next();
+});
+
+router.use('/debug', requireStagingFirebaseProject);
+router.use('/test-document-access', requireStagingFirebaseProject);
+router.use('/test-document-system', requireStagingFirebaseProject);
+router.use('/test-verification-flow', requireStagingFirebaseProject);
 
 // Note: Authentication is now handled by authMiddleware in server.js
 // This middleware validates backend JWT tokens and sets req.user with user data
@@ -66,6 +157,51 @@ const normalizeTimestamp = (value) => {
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? value : parsed.toISOString();
 };
+
+const statusUpdateSortMillis = (value) => {
+  if (!value) return 0;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? 0 : value.getTime();
+  }
+  if (typeof value.toDate === 'function') {
+    try {
+      const date = value.toDate();
+      return date instanceof Date && !Number.isNaN(date.getTime()) ? date.getTime() : 0;
+    } catch {
+      return 0;
+    }
+  }
+  if (typeof value.seconds === 'number') {
+    return value.seconds * 1000 + (value.nanoseconds || 0) / 1_000_000;
+  }
+  return 0;
+};
+
+async function fetchBookingStatusUpdatesForAdmin(db, bookingId) {
+  const snapshot = await db.collection('booking_status_updates')
+    .where('bookingId', '==', bookingId)
+    .limit(200)
+    .get();
+
+  const rows = snapshot.docs.map((doc) => {
+    const data = doc.data() || {};
+    const rawTimestamp = data.timestamp;
+    return {
+      status: data.status,
+      notes: data.metadata?.notes ?? null,
+      timestamp: normalizeTimestamp(rawTimestamp)
+        || (typeof rawTimestamp === 'string' ? rawTimestamp : null),
+      _sortMs: statusUpdateSortMillis(rawTimestamp)
+    };
+  });
+
+  rows.sort((a, b) => a._sortMs - b._sortMs);
+  return rows.map(({ _sortMs, ...entry }) => entry);
+}
 
 const SIGNED_URL_TTL_MS = 1000 * 60 * 60 * 6; // 6 hours
 let cachedStorageInstance;
@@ -368,6 +504,32 @@ router.get('/profile', async (req, res) => {
 });
 
 /**
+ * @route   GET /api/admin/dashboard/counts
+ * @desc    Dashboard aggregate counts (no monetary fields)
+ * @access  Private (Admin only)
+ */
+router.get('/dashboard/counts', async (req, res) => {
+  try {
+    const data = await fetchDashboardCounts();
+    res.json({
+      success: true,
+      data,
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    console.error('Error fetching dashboard counts:', error);
+    res.status(500).json({
+      success: false,
+      error: {
+        code: 'DASHBOARD_COUNTS_ERROR',
+        message: 'Failed to fetch dashboard counts'
+      },
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
  * @route   GET /api/admin/users
  * @desc    Get all users (customers and drivers)
  * @access  Private (Admin only)
@@ -555,85 +717,71 @@ router.post('/admins', [
   checkValidation
 ], async (req, res) => {
   try {
-    const { email, displayName, role = 'super_admin', permissions = [] } = req.body;
-    
-    if (!email || !displayName) {
+    const { email, displayName, role, temporaryPassword } = req.body;
+
+    if (!email || !displayName || !role || !temporaryPassword) {
       return res.status(400).json({
         success: false,
         error: {
           code: 'MISSING_FIELDS',
-          message: 'Email and display name are required'
+          message: 'email, displayName, role, and temporaryPassword are required'
         }
       });
     }
 
-    const db = getFirestore();
-    
-    // Check if admin already exists
-    const existingAdmin = await db.collection('adminUsers')
-      .where('email', '==', email)
-      .get();
-    
-    if (!existingAdmin.empty) {
+    if (!isAdminRole(role)) {
       return res.status(400).json({
         success: false,
         error: {
-          code: 'ADMIN_EXISTS',
-          message: 'Admin user already exists'
+          code: 'INVALID_ADMIN_ROLE',
+          message: `role must be one of: ${ADMIN_ROLES.join(', ')}`
         }
       });
     }
 
-    // Generate a unique UID for the admin
-    const adminUid = `admin_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-
-    // Create admin user data
-    const adminData = {
-      uid: adminUid,
-      id: adminUid,
-      email: email,
-      displayName: displayName,
-      role: role,
-      permissions: permissions.length > 0 ? permissions : getDefaultPermissions(role),
-      isActive: true,
-      isEmailVerified: false,
-      accountStatus: 'pending',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      createdBy: req.user.uid || req.user.userId,
-      lastLogin: null
-    };
-
-    // Store in adminUsers collection
-    await db.collection('adminUsers').doc(adminUid).set(adminData);
-    
-    // Also store in users collection for consistency
-    await db.collection('users').doc(adminUid).set({
-      ...adminData,
-      userType: 'admin'
+    const result = await createAdminStaff({
+      email,
+      displayName,
+      role,
+      temporaryPassword,
+      createdBy: req.user.uid || req.user.userId
     });
-    
+
+    if (!result.created) {
+      return res.status(200).json({
+        success: true,
+        message: 'Admin user already exists',
+        data: {
+          uid: result.uid,
+          email: result.email,
+          displayName: result.displayName,
+          role: result.role
+        },
+        alreadyExists: true,
+        timestamp: new Date().toISOString()
+      });
+    }
+
     res.status(201).json({
       success: true,
       message: 'Admin user created successfully',
       data: {
-        uid: adminUid,
-        email: email,
-        displayName: displayName,
-        role: role,
-        permissions: adminData.permissions,
-        status: 'pending_activation'
+        uid: result.uid,
+        email: result.email,
+        displayName: result.displayName,
+        role: result.role,
+        accountStatus: 'active'
       },
       timestamp: new Date().toISOString()
     });
-
   } catch (error) {
     console.error('Error creating admin user:', error);
-    res.status(500).json({
+    const status = error.status || 500;
+    res.status(status).json({
       success: false,
       error: {
-        code: 'CREATE_ADMIN_ERROR',
-        message: 'Failed to create admin user',
+        code: error.code || 'CREATE_ADMIN_ERROR',
+        message: error.message || 'Failed to create admin user',
         details: error.message
       },
       timestamp: new Date().toISOString()
@@ -649,7 +797,7 @@ router.post('/admins', [
 router.put('/admins/:uid', async (req, res) => {
   try {
     const { uid } = req.params;
-    const { displayName, role, permissions, isActive } = req.body;
+    const { displayName, role, isActive } = req.body;
     
     const db = getFirestore();
     
@@ -682,15 +830,49 @@ router.put('/admins/:uid', async (req, res) => {
     };
 
     if (displayName) updateData.displayName = displayName;
-    if (role && req.user.role === 'super_admin') updateData.role = role;
-    if (permissions && req.user.role === 'super_admin') updateData.permissions = permissions;
-    if (isActive !== undefined && req.user.role === 'super_admin') updateData.isActive = isActive;
+    if (role && req.user.role === 'super_admin') {
+      if (!isAdminRole(role)) {
+        return res.status(400).json({
+          success: false,
+          error: {
+            code: 'INVALID_ADMIN_ROLE',
+            message: `role must be one of: ${ADMIN_ROLES.join(', ')}`
+          }
+        });
+      }
+      updateData.role = role;
+    }
+
+    if (isActive === false && req.user.role === 'super_admin') {
+      const disabled = await disableAdminStaff(uid, {
+        disabledBy: req.user.uid || req.user.userId
+      });
+      return res.json({
+        success: true,
+        message: 'Admin user disabled successfully',
+        data: disabled,
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    if (isActive === true && req.user.role === 'super_admin') {
+      updateData.isActive = true;
+      updateData.accountStatus = 'active';
+    }
 
     // Update adminUsers collection
     await db.collection('adminUsers').doc(uid).update(updateData);
-    
+
     // Update users collection
     await db.collection('users').doc(uid).update(updateData);
+
+    if (role && req.user.role === 'super_admin') {
+      const { getAuth } = require('firebase-admin/auth');
+      await getAuth().setCustomUserClaims(uid, {
+        userType: 'admin',
+        role: updateData.role
+      });
+    }
     
     res.json({
       success: true,
@@ -724,60 +906,37 @@ router.put('/admins/:uid', async (req, res) => {
 router.delete('/admins/:uid', async (req, res) => {
   try {
     const { uid } = req.params;
-    
-    // Only super admin can delete other admins
-    if (req.user.role !== 'super_admin') {
-      return res.status(403).json({
-        success: false,
-        error: {
-          code: 'INSUFFICIENT_PERMISSIONS',
-          message: 'Only super admin can delete admin users'
-        }
-      });
-    }
 
-    // Cannot delete self
     if ((req.user.uid || req.user.userId) === uid) {
       return res.status(400).json({
         success: false,
         error: {
           code: 'CANNOT_DELETE_SELF',
           message: 'You cannot delete your own account'
-        }
+        },
+        timestamp: new Date().toISOString()
       });
     }
 
-    const db = getFirestore();
-    
-    // Check if admin exists
-    const adminDoc = await db.collection('adminUsers').doc(uid).get();
-    if (!adminDoc.exists) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          code: 'ADMIN_NOT_FOUND',
-          message: 'Admin user not found'
-        }
-      });
-    }
+    const deleted = await adminStaffService.deleteAdminStaff(uid, {
+      deletedBy: req.user.uid || req.user.userId
+    });
 
-    // Delete from both collections
-    await db.collection('adminUsers').doc(uid).delete();
-    await db.collection('users').doc(uid).delete();
-    
     res.json({
       success: true,
       message: 'Admin user deleted successfully',
+      data: deleted,
       timestamp: new Date().toISOString()
     });
 
   } catch (error) {
     console.error('Error deleting admin user:', error);
-    res.status(500).json({
+    const status = error.status || 500;
+    res.status(status).json({
       success: false,
       error: {
-        code: 'DELETE_ADMIN_ERROR',
-        message: 'Failed to delete admin user',
+        code: error.code || 'DELETE_ADMIN_ERROR',
+        message: error.message || 'Failed to delete admin user',
         details: error.message
       },
       timestamp: new Date().toISOString()
@@ -805,7 +964,11 @@ function getDefaultPermissions(role) {
 router.get('/drivers', async (req, res) => {
   try {
     const db = getFirestore();
-    const { limit = 20, offset = 0, status, verificationStatus } = req.query;
+    const { normalizeAdminRole } = require('../constants/adminRoles');
+    const viewerRole = normalizeAdminRole(req.user.uid, req.user.role);
+    const isSupportViewer = viewerRole === 'support';
+    const { limit = 20, offset = 0, status, verificationStatus, online } = req.query;
+    const filterOnline = online === 'true' || online === true;
 
     // ✅ CORE FIX: First, ensure all drivers have createdAt field (fix missing ones)
     // This prevents drivers from being excluded from queries
@@ -840,15 +1003,7 @@ router.get('/drivers', async (req, res) => {
       // Continue anyway - fallback query will handle it
     }
 
-    let query = db.collection('users').where('userType', '==', 'driver');
-
-    // Apply filters
-    if (status) {
-      query = query.where('isActive', '==', status === 'active');
-    }
-    if (verificationStatus) {
-      query = query.where('isVerified', '==', verificationStatus === 'verified');
-    }
+    let query = buildAdminDriversFilterQuery(db, { status, verificationStatus, online: filterOnline });
 
     // ✅ CRITICAL FIX: Try indexed query first, fallback to simple query if it fails
     let snapshot;
@@ -859,15 +1014,7 @@ router.get('/drivers', async (req, res) => {
     } catch (indexError) {
       // Fallback: Query without orderBy if index is missing or createdAt has wrong type
       console.warn('⚠️ [ADMIN] Indexed query failed, using fallback query:', indexError.message);
-      let fallbackQuery = db.collection('users').where('userType', '==', 'driver');
-      
-      if (status) {
-        fallbackQuery = fallbackQuery.where('isActive', '==', status === 'active');
-      }
-      if (verificationStatus) {
-        fallbackQuery = fallbackQuery.where('isVerified', '==', verificationStatus === 'verified');
-      }
-      
+      let fallbackQuery = buildAdminDriversFilterQuery(db, { status, verificationStatus, online: filterOnline });
       // Get all matching drivers, then sort in-memory
       const allDrivers = await fallbackQuery.get();
       const driversArray = allDrivers.docs.map(doc => {
@@ -1125,9 +1272,14 @@ router.get('/drivers', async (req, res) => {
       });
       
       // ✅ CRITICAL FIX: Documents are already normalized in mergedDocuments (keys converted to camelCase)
-      // Use mergedDocuments directly as normalizedDocuments
       const normalizedDocuments = mergedDocuments;
-      
+      const presentedDocuments = {};
+      for (const [docKey, docValue] of Object.entries(normalizedDocuments)) {
+        presentedDocuments[docKey] = docValue
+          ? await presentDriverKycDocumentMapEntry(docValue)
+          : docValue;
+      }
+
       // ✅ CRITICAL FIX: Get calculated earnings from map (batch fetched above)
       // driverId is declared at line 990 above
       const earningsData = earningsMap.get(driverId) || {
@@ -1165,9 +1317,9 @@ router.get('/drivers', async (req, res) => {
         // Try both camelCase and snake_case keys
         const camelKey = docType;
         const snakeKey = docType.replace(/([A-Z])/g, '_$1').toLowerCase();
-        const doc = normalizedDocuments[camelKey] || normalizedDocuments[snakeKey];
+        const doc = presentedDocuments[camelKey] || presentedDocuments[snakeKey];
         
-        if (doc && (doc.url || doc.downloadURL)) {
+        if (doc && isDriverKycDocumentPresent(doc)) {
           totalDocs++;
           const isDocVerified = doc.status === 'verified' || 
                                doc.verified === true || 
@@ -1235,7 +1387,7 @@ router.get('/drivers', async (req, res) => {
       
       // ✅ CRITICAL FIX: Flatten nested driver data for admin dashboard
       // Admin expects isOnline/isAvailable at top level, not nested under driver object
-      drivers.push({
+      const driverEntry = {
         id: doc.id,
         uid: doc.id,
         ...data,
@@ -1282,10 +1434,20 @@ router.get('/drivers', async (req, res) => {
           commissionThisMonth: earningsData.commissionThisMonth || 0
         },
         // ✅ CRITICAL FIX: Include normalized documents for status display
-        documents: normalizedDocuments,
+        documents: presentedDocuments,
         createdAt: data.createdAt?.toDate?.() || data.createdAt,
         updatedAt: data.updatedAt?.toDate?.() || data.updatedAt
-      });
+      };
+
+      if (isSupportViewer) {
+        delete driverEntry.earnings;
+        if (driverEntry.driver && typeof driverEntry.driver === 'object') {
+          const { wallet, ...driverWithoutWallet } = driverEntry.driver;
+          driverEntry.driver = driverWithoutWallet;
+        }
+      }
+
+      drivers.push(driverEntry);
     }
 
     console.log(`✅ [ADMIN] Fetched ${drivers.length} drivers with flattened status data`);
@@ -1307,13 +1469,23 @@ router.get('/drivers', async (req, res) => {
       }
     }
 
+    let totalCount = 0;
+    try {
+      totalCount = await firestoreCount(
+        buildAdminDriversFilterQuery(db, { status, verificationStatus, online: filterOnline })
+      );
+    } catch (countError) {
+      console.warn('⚠️ [ADMIN] Failed to get driver totalCount:', countError.message);
+    }
+
     res.json({
       success: true,
       data: drivers,
       pagination: {
         limit: Math.max(1, Math.min(100, parseInt(limit) || 20)),
         offset: Math.max(0, parseInt(offset) || 0),
-        total: drivers.length
+        total: drivers.length,
+        totalCount
       },
       timestamp: new Date().toISOString()
     });
@@ -1394,6 +1566,10 @@ router.delete('/drivers/:id', async (req, res) => {
     const bookingsSnapshot = await db.collection('bookings')
       .where('driverId', '==', id)
       .get();
+    const cleanupBookings = bookingsSnapshot.docs.map((doc) => ({
+      bookingId: doc.id,
+      driverId: id
+    }));
     
     bookingsSnapshot.forEach(doc => {
       batch.update(doc.ref, {
@@ -1421,6 +1597,9 @@ router.delete('/drivers/:id', async (req, res) => {
     });
 
     await batch.commit();
+    await Promise.all(cleanupBookings.map((booking) =>
+      releaseBookingTrackingResources({ ...booking, clearDriverLocation: false, db })
+    ));
 
     res.json({
       success: true,
@@ -1506,6 +1685,10 @@ router.put('/drivers/:id/ban', async (req, res) => {
       .where('driverId', '==', id)
       .where('status', 'in', ['pending', 'accepted', 'in_progress'])
       .get();
+    const cleanupBookings = activeBookingsSnapshot.docs.map((doc) => ({
+      bookingId: doc.id,
+      driverId: id
+    }));
     
     activeBookingsSnapshot.forEach(doc => {
       batch.update(doc.ref, {
@@ -1533,6 +1716,9 @@ router.put('/drivers/:id/ban', async (req, res) => {
     });
 
     await batch.commit();
+    await Promise.all(cleanupBookings.map((booking) =>
+      releaseBookingTrackingResources({ ...booking, clearDriverLocation: false, db })
+    ));
 
     res.json({
       success: true,
@@ -1566,11 +1752,14 @@ router.put('/drivers/:id/ban', async (req, res) => {
 router.get('/bookings', async (req, res) => {
   try {
     const db = getFirestore();
-    const { limit = 20, offset = 0, status, dateFrom, dateTo } = req.query;
+    const { limit = 20, offset = 0, status, dateFrom, dateTo, sourceType } = req.query;
 
     let query = db.collection('bookings');
 
     // Apply filters
+    if (sourceType === 'marketplace') {
+      query = query.where('sourceType', '==', 'marketplace');
+    }
     if (status) {
       query = query.where('status', '==', status);
     }
@@ -1589,6 +1778,9 @@ router.get('/bookings', async (req, res) => {
 
     for (const doc of snapshot.docs) {
       const data = doc.data();
+      if (!matchesSourceTypeFilter(data, sourceType)) {
+        continue;
+      }
 
       const pickupVerification = await normalizeVerification(
         data.pickupVerification,
@@ -1648,6 +1840,7 @@ router.get('/bookings', async (req, res) => {
           value: data.package?.value || 0
         },
         status: data.status || 'pending',
+        sourceType: resolveBookingSourceType(data),
         // Map fare information
         fare: data.fare || data.pricing || {
           baseFare: 0,
@@ -1671,13 +1864,26 @@ router.get('/bookings', async (req, res) => {
       bookings.push(mappedBooking);
     }
 
+    let totalCount = null;
+    if (canExpressSourceTypeInFirestore(sourceType)) {
+      try {
+        totalCount = await firestoreCount(
+          buildAdminBookingsFilterQuery(db, { status, dateFrom, dateTo, sourceType })
+        );
+      } catch (countError) {
+        console.warn('⚠️ [ADMIN] Failed to get booking totalCount:', countError.message);
+        totalCount = 0;
+      }
+    }
+
     res.json({
       success: true,
       data: bookings,
       pagination: {
         limit: Math.max(1, Math.min(100, parseInt(limit) || 20)),
         offset: Math.max(0, parseInt(offset) || 0),
-        total: bookings.length
+        total: bookings.length,
+        totalCount
       },
       timestamp: new Date().toISOString()
     });
@@ -1704,10 +1910,10 @@ router.get('/bookings', async (req, res) => {
 router.get('/bookings/active', async (req, res) => {
   try {
     const db = getFirestore();
-    const { limit = 50 } = req.query;
+    const { limit = 50, sourceType } = req.query;
 
-    // ✅ UNIFIED STATUS DEFINITION: Use consistent status names
-    const activeStatuses = ['pending', 'driver_assigned', 'accepted', 'driver_enroute', 'driver_arrived', 'picked_up', 'in_transit'];
+    // ✅ UNIFIED STATUS DEFINITION: Use consistent status names (see ADMIN_LIST_ACTIVE_BOOKING_STATUSES)
+    const activeStatuses = ADMIN_LIST_ACTIVE_BOOKING_STATUSES;
     const bookings = [];
 
     for (const status of activeStatuses) {
@@ -1720,11 +1926,15 @@ router.get('/bookings/active', async (req, res) => {
 
       snapshot.forEach(doc => {
         const data = doc.data();
+        if (!matchesSourceTypeFilter(data, sourceType)) {
+          return;
+        }
         const mappedBooking = {
           id: doc.id,
           customerId: data.customerId,
           driverId: data.driverId,
           status: data.status,
+          sourceType: resolveBookingSourceType(data),
           pickupLocation: data.pickupLocation,
           dropoffLocation: data.dropoffLocation,
           fare: data.fare || data.pricing?.totalAmount || 0,
@@ -1797,11 +2007,14 @@ router.get('/bookings/:id', async (req, res) => {
       data.photoVerification?.delivery
     );
 
+    const statusUpdates = await fetchBookingStatusUpdatesForAdmin(db, id);
+
     const booking = {
       id: bookingDoc.id,
       customerId: data.customerId,
       driverId: data.driverId,
       status: data.status,
+      sourceType: resolveBookingSourceType(data),
       pickupLocation: data.pickupLocation,
       dropoffLocation: data.dropoffLocation,
       fare: data.fare || data.pricing?.totalAmount || 0,
@@ -1822,7 +2035,10 @@ router.get('/bookings/:id', async (req, res) => {
         phone: data.dropoff?.phone || ''
       },
       pickupVerification,
-      deliveryVerification
+      deliveryVerification,
+      statusUpdates,
+      allowedAdminTransitions: getAllowedAdminTransitions(data.status),
+      originalData: data
     };
 
     res.json({
@@ -1850,76 +2066,38 @@ router.get('/bookings/:id', async (req, res) => {
  * @desc    Update booking status
  * @access  Private (Admin only)
  */
-router.put('/bookings/:id/status', async (req, res) => {
+router.put('/bookings/:id/status', superAdminBookingControl, async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
-    const db = getFirestore();
+    const { status, reason } = req.body;
+    const adminId = req.user.uid || req.user.userId;
 
-    // ✅ CRITICAL FIX: Use unified status definitions
-    const validStatuses = ['pending', 'driver_assigned', 'accepted', 'driver_enroute', 'driver_arrived', 'picked_up', 'in_transit', 'delivered', 'completed', 'cancelled', 'rejected', 'payment_pending'];
-    if (!validStatuses.includes(status)) {
+    if (!status) {
       return res.status(400).json({
         success: false,
         error: {
           code: 'INVALID_STATUS',
-          message: 'Invalid booking status',
-          details: `Status must be one of: ${validStatuses.join(', ')}`
+          message: 'Status is required'
         },
         timestamp: new Date().toISOString()
       });
     }
 
-    // Get booking
-    const bookingRef = db.collection('bookings').doc(id);
-    const bookingDoc = await bookingRef.get();
-
-    if (!bookingDoc.exists) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          code: 'BOOKING_NOT_FOUND',
-          message: 'Booking not found'
-        },
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    // Update booking status
-    await bookingRef.update({
-      status: status,
-      updatedAt: new Date(),
-      'statusHistory': db.FieldValue.arrayUnion({
-        status: status,
-        updatedBy: req.user.uid || req.user.userId,
-        updatedAt: new Date(),
-        role: 'admin'
-      })
+    const data = await adminUpdateBookingStatus({
+      bookingId: id,
+      status,
+      adminId,
+      reason
     });
-
-    console.log(`✅ [ADMIN] Booking ${id} status updated to ${status} by admin ${req.user.email || req.user.userId}`);
 
     res.json({
       success: true,
       message: 'Booking status updated successfully',
-      data: {
-        bookingId: id,
-        status: status
-      },
+      data,
       timestamp: new Date().toISOString()
     });
-
   } catch (error) {
-    console.error('Error updating booking status:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'UPDATE_BOOKING_STATUS_ERROR',
-        message: 'Failed to update booking status',
-        details: error.message
-      },
-      timestamp: new Date().toISOString()
-    });
+    return respondAdminInterventionError(res, error, 'UPDATE_BOOKING_STATUS_ERROR');
   }
 });
 
@@ -1928,7 +2106,7 @@ router.put('/bookings/:id/status', async (req, res) => {
  * @desc    Delete a booking (admin only)
  * @access  Private (Admin only)
  */
-router.delete('/bookings/:id', async (req, res) => {
+router.delete('/bookings/:id', superAdminOnly, async (req, res) => {
   try {
     const { id } = req.params;
     const db = getFirestore();
@@ -1952,6 +2130,22 @@ router.delete('/bookings/:id', async (req, res) => {
     }
 
     const bookingData = bookingDoc.data();
+
+    const { COMPLETED_BOOKING_STATUSES } = require('../constants/bookingStatuses');
+    if (!COMPLETED_BOOKING_STATUSES.includes(bookingData.status)) {
+      return res.status(409).json({
+        success: false,
+        error: {
+          code: 'BOOKING_ACTIVE',
+          message: 'Cannot delete an active booking. Cancel or use admin intervention instead.',
+          details: {
+            bookingId: id,
+            status: bookingData.status
+          }
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
 
     // Get reason from body or query params
     const reason = req.body.reason || req.query.reason || 'No reason provided';
@@ -2194,72 +2388,12 @@ router.get('/emergency/alerts/active', async (req, res) => {
       });
     });
 
-    // If no alerts exist, create some mock data for testing
-    if (activeAlerts.length === 0) {
-      const mockAlerts = [
-        {
-          id: 'mock-alert-1',
-          alertId: 'mock-alert-1',
-          userId: 'customer-1',
-          userType: 'customer',
-          userInfo: {
-            name: 'Alice Johnson',
-            phone: '+1234567890'
-          },
-          type: 'medical',
-          priority: 'high',
-          status: 'active',
-          location: {
-            address: '123 Main St, New York, NY',
-            latitude: 40.7128,
-            longitude: -74.0060
-          },
-          description: 'Customer experiencing chest pain during ride',
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString()
-        },
-        {
-          id: 'mock-alert-2',
-          alertId: 'mock-alert-2',
-          userId: 'customer-2',
-          userType: 'customer',
-          userInfo: {
-            name: 'Bob Smith',
-            phone: '+1234567891'
-          },
-          type: 'other',
-          priority: 'medium',
-          status: 'active',
-          location: {
-            address: '456 Broadway, New York, NY',
-            latitude: 40.7589,
-            longitude: -73.9851
-          },
-          description: 'Driver reported aggressive behavior from customer',
-          createdAt: new Date(Date.now() - 300000).toISOString(), // 5 minutes ago
-          updatedAt: new Date(Date.now() - 300000).toISOString()
-        }
-      ];
-
-      // Store mock alerts in Firestore for future use
-      for (const alert of mockAlerts) {
-        await db.collection('emergencyAlerts').doc(alert.id).set(alert);
-      }
-
-      res.json({
-        success: true,
-        data: mockAlerts,
-        count: mockAlerts.length,
-        timestamp: new Date().toISOString()
-      });
-    } else {
-      res.json({
-        success: true,
-        data: activeAlerts,
-        count: activeAlerts.length,
-        timestamp: new Date().toISOString()
-      });
-    }
+    res.json({
+      success: true,
+      data: activeAlerts,
+      count: activeAlerts.length,
+      timestamp: new Date().toISOString()
+    });
 
   } catch (error) {
     console.error('Error fetching active emergency alerts:', error);
@@ -2753,57 +2887,7 @@ router.get('/drivers/:driverId/documents', async (req, res) => {
 
     const driverData = driverDoc.data();
     
-    // ✅ CRITICAL FIX: Fetch actual documents from Firebase Storage (same logic as driver endpoint)
-    const bucket = getStorage().bucket();
-    const [files] = await bucket.getFiles({
-      prefix: `drivers/${driverId}/documents/`,
-    });
-
-    const documents = {};
-    const documentFiles = {};
-
-    // Group files by document type
-    for (const file of files) {
-      try {
-        const pathParts = file.name.split('/');
-        const documentType = pathParts[pathParts.length - 2];
-        
-        if (!documentFiles[documentType]) {
-          documentFiles[documentType] = [];
-        }
-        
-        const [downloadURL] = await file.getSignedUrl({
-          action: 'read',
-          expires: '03-01-2500'
-        });
-
-        const [metadata] = await file.getMetadata();
-        
-        documentFiles[documentType].push({
-          fileName: file.name.split('/').pop(),
-          filePath: file.name,
-          downloadURL: downloadURL,
-          size: metadata.size,
-          uploadedAt: metadata.timeCreated,
-          contentType: metadata.contentType,
-          customMetadata: metadata.customMetadata || {}
-        });
-      } catch (fileError) {
-        console.error(`❌ [ADMIN_DOCS] Error processing file ${file.name}:`, fileError);
-      }
-    }
-
-    // Select the latest file for each document type
-    for (const [documentType, files] of Object.entries(documentFiles)) {
-      if (files.length > 0) {
-        const sortedFiles = files.sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
-        documents[documentType] = sortedFiles[0];
-        
-        if (files.length > 1) {
-          console.warn(`⚠️ [ADMIN_DOCS] Multiple files found for ${documentType}: ${files.length} files. Using latest: ${sortedFiles[0].fileName}`);
-        }
-      }
-    }
+    const documents = await listLatestDriverKycDocumentsFromStorage(driverId);
 
     // ✅ CRITICAL FIX: Get actual verification status from Firestore
     const firestoreDocs = driverData.driver?.documents || driverData.documents || {};
@@ -3722,6 +3806,141 @@ router.get('/support/tickets', async (req, res) => {
 });
 
 /**
+ * @route   POST /api/admin/support/tickets/:id/reply
+ * @desc    Add admin message to support ticket thread
+ * @access  Private (Admin only)
+ */
+router.post('/support/tickets/:id/reply', async (req, res) => {
+  try {
+    const { id: ticketId } = req.params;
+    const { message } = req.body;
+    const adminId = req.user.uid || req.user.userId;
+
+    const data = await adminSupportTicketService.appendAdminReply({
+      ticketId,
+      adminId,
+      message
+    });
+
+    res.json({
+      success: true,
+      message: 'Message added successfully',
+      data,
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    console.error('Error replying to support ticket:', error);
+    res.status(error.status || 500).json({
+      success: false,
+      error: {
+        code: error.code || 'TICKET_REPLY_ERROR',
+        message: error.message || 'Failed to add message to ticket',
+        details: error.status ? undefined : error.message
+      },
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
+ * @route   PUT /api/admin/support/tickets/:id/status
+ * @desc    Update support ticket status
+ * @access  Private (Admin only)
+ */
+router.put('/support/tickets/:id/status', async (req, res) => {
+  try {
+    const { id: ticketId } = req.params;
+    const { status, adminNotes } = req.body;
+    const adminId = req.user.uid || req.user.userId;
+
+    if (!status) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'status is required'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    const data = await adminSupportTicketService.setTicketStatus({
+      ticketId,
+      status,
+      adminId,
+      adminNotes
+    });
+
+    res.json({
+      success: true,
+      message: 'Ticket status updated successfully',
+      data,
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    console.error('Error updating support ticket status:', error);
+    res.status(error.status || 500).json({
+      success: false,
+      error: {
+        code: error.code || 'TICKET_STATUS_ERROR',
+        message: error.message || 'Failed to update ticket status',
+        details: error.status ? undefined : error.message
+      },
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
+ * @route   PUT /api/admin/emergency/alerts/:id/status
+ * @desc    Acknowledge or resolve an emergency alert
+ * @access  Private (Admin only)
+ */
+router.put('/emergency/alerts/:id/status', async (req, res) => {
+  try {
+    const { id: alertId } = req.params;
+    const { status, note } = req.body;
+    const adminId = req.user.uid || req.user.userId;
+
+    if (!status) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'status is required'
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    const data = await adminEmergencyAlertService.updateAlertStatus({
+      alertId,
+      status,
+      adminId,
+      note
+    });
+
+    res.json({
+      success: true,
+      message: 'Emergency alert updated successfully',
+      data,
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    console.error('Error updating emergency alert status:', error);
+    res.status(error.status || 500).json({
+      success: false,
+      error: {
+        code: error.code || 'UPDATE_ALERT_STATUS_ERROR',
+        message: error.message || 'Failed to update emergency alert status',
+        details: error.status ? undefined : error.message
+      },
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
  * @route   POST /api/admin/support/tickets/:ticketId/resolve
  * @desc    Resolve a support ticket
  * @access  Private (Admin only)
@@ -4438,37 +4657,25 @@ router.get('/revenue/summary', async (req, res) => {
 router.get('/revenue/trends', async (req, res) => {
   try {
     const revenueService = require('../services/revenueService');
-    
-    // Check if method exists
-    if (typeof revenueService.getRevenueTrends !== 'function') {
-      console.error('❌ [ADMIN] getRevenueTrends method not found in revenueService');
-      // Fallback: use getRevenueByPeriod for last 30 days
-      const endDate = new Date();
-      const startDate = new Date();
-      startDate.setDate(startDate.getDate() - 30);
-      
-      const revenueTrends = await revenueService.getRevenueByPeriod(startDate, endDate, 'daily');
-      
-      if (!revenueTrends || revenueTrends.success === false) {
-        return res.status(500).json({
-          success: false,
-          error: {
-            code: 'REVENUE_TRENDS_ERROR',
-            message: 'Failed to get revenue trends',
-            details: revenueTrends?.details || 'Unknown error occurred'
-          },
-          timestamp: new Date().toISOString()
-        });
-      }
-      
-      return res.json({
-        success: true,
-        data: revenueTrends,
+    const { startDate, endDate, period = 'daily' } = req.query;
+
+    if (period && !['daily', 'weekly', 'monthly'].includes(String(period))) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: 'INVALID_PERIOD',
+          message: 'Invalid period',
+          details: 'period must be daily, weekly, or monthly'
+        },
         timestamp: new Date().toISOString()
       });
     }
-    
-    const revenueTrends = await revenueService.getRevenueTrends();
+
+    const revenueTrends = await revenueService.getRevenueTrends({
+      startDate,
+      endDate,
+      period: String(period)
+    });
 
     // Check if the revenue service returned an error
     if (!revenueTrends || revenueTrends.success === false) {
@@ -4486,7 +4693,7 @@ router.get('/revenue/trends', async (req, res) => {
 
     res.json({
       success: true,
-      data: revenueTrends,
+      data: revenueTrends.trends || [],
       timestamp: new Date().toISOString()
     });
 
@@ -4510,7 +4717,7 @@ router.get('/revenue/trends', async (req, res) => {
  * @desc    Get real money revenue from top-ups
  * @access  Private (Admin)
  */
-router.get('/revenue/real-money', requireAdmin, async (req, res) => {
+router.get('/revenue/real-money', async (req, res) => {
   try {
     const revenueService = require('../services/revenueService');
     
@@ -4679,13 +4886,14 @@ router.get('/analytics/bookings', async (req, res) => {
     const cancellationRate = totalBookings > 0 ? Math.round((cancelledBookings / totalBookings) * 100) : 0;
 
     // Average booking value
-    const totalValue = bookings.reduce((sum, booking) => sum + (booking.fare || 0), 0);
+    const totalValue = bookings.reduce((sum, booking) => sum + resolveBookingFareTotal(booking), 0);
     const averageBookingValue = totalBookings > 0 ? totalValue / totalBookings : 0;
 
     // Peak hours analysis
     const hourlyBookings = {};
     bookings.forEach(booking => {
-      const hour = new Date(booking.createdAt.toDate()).getHours();
+      const created = booking.createdAt?.toDate ? booking.createdAt.toDate() : new Date(booking.createdAt);
+      const hour = created.getHours();
       hourlyBookings[hour] = (hourlyBookings[hour] || 0) + 1;
     });
 
@@ -5430,6 +5638,17 @@ router.get('/customers/:id', async (req, res) => {
 
     // No wallet system for customers
 
+    const restrictionRaw = customerData.customer?.marketplace?.restriction;
+    let marketplaceRestriction = null;
+    if (restrictionRaw && typeof restrictionRaw === 'object') {
+      marketplaceRestriction = {
+        active: restrictionRaw.active === true,
+        reason: typeof restrictionRaw.reason === 'string' ? restrictionRaw.reason : null,
+        setAt: restrictionRaw.setAt?.toDate?.() || restrictionRaw.setAt || null,
+        setBy: typeof restrictionRaw.setBy === 'string' ? restrictionRaw.setBy : null
+      };
+    }
+
     // Format customer data properly
     const formattedCustomerData = {
       id: customerDoc.id,
@@ -5449,7 +5668,12 @@ router.get('/customers/:id', async (req, res) => {
       userType: customerData.userType || 'customer',
       isActive: customerData.isActive !== false,
       isVerified: customerData.isVerified || false,
-      bookingsCount: bookingsSnapshot.size
+      bookingsCount: bookingsSnapshot.size,
+      customer: {
+        marketplace: {
+          restriction: marketplaceRestriction
+        }
+      }
     };
 
     res.json({
@@ -5634,6 +5858,10 @@ router.put('/customers/:id/ban', async (req, res) => {
       .where('customerId', '==', id)
       .where('status', 'in', ['pending', 'accepted', 'in_progress'])
       .get();
+    const cleanupBookings = activeBookingsSnapshot.docs.map((doc) => ({
+      bookingId: doc.id,
+      driverId: doc.data().driverId || null
+    }));
     
     activeBookingsSnapshot.forEach(doc => {
       batch.update(doc.ref, {
@@ -5661,6 +5889,9 @@ router.put('/customers/:id/ban', async (req, res) => {
     });
 
     await batch.commit();
+    await Promise.all(cleanupBookings.map((booking) =>
+      releaseBookingTrackingResources({ ...booking, db })
+    ));
 
     res.json({
       success: true,
@@ -5731,6 +5962,10 @@ router.delete('/customers/:id', async (req, res) => {
     const bookingsSnapshot = await db.collection('bookings')
       .where('customerId', '==', id)
       .get();
+    const cleanupBookings = bookingsSnapshot.docs.map((doc) => ({
+      bookingId: doc.id,
+      driverId: doc.data().driverId || null
+    }));
     
     bookingsSnapshot.forEach(doc => {
       batch.update(doc.ref, {
@@ -5758,6 +5993,9 @@ router.delete('/customers/:id', async (req, res) => {
     });
 
     await batch.commit();
+    await Promise.all(cleanupBookings.map((booking) =>
+      releaseBookingTrackingResources({ ...booking, db })
+    ));
 
     res.json({
       success: true,
@@ -6079,47 +6317,6 @@ router.get('/support-tickets', async (req, res) => {
       error: {
         code: 'SUPPORT_TICKETS_ERROR',
         message: 'Failed to get support tickets',
-        details: error.message
-      },
-      timestamp: new Date().toISOString()
-    });
-  }
-});
-
-/**
- * @route   GET /api/admin/system/users/online
- * @desc    Get online users count
- * @access  Private (Admin only)
- */
-router.get('/system/users/online', async (req, res) => {
-  try {
-    const db = getFirestore();
-    
-    // Get users who were active in the last 5 minutes
-    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
-    
-    const onlineUsersSnapshot = await db.collection('users')
-      .where('lastSeen', '>=', fiveMinutesAgo)
-      .get();
-    
-    const onlineCount = onlineUsersSnapshot.size;
-    
-    res.json({
-      success: true,
-      data: {
-        onlineUsers: onlineCount,
-        lastChecked: new Date().toISOString()
-      },
-      timestamp: new Date().toISOString()
-    });
-
-  } catch (error) {
-    console.error('❌ Error getting online users:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'ONLINE_USERS_ERROR',
-        message: 'Failed to get online users count',
         details: error.message
       },
       timestamp: new Date().toISOString()
@@ -6696,45 +6893,6 @@ router.get('/system/metrics', async (req, res) => {
 });
 
 /**
- * @route   GET /api/admin/admins
- * @desc    Get all admin users
- * @access  Private (Admin only)
- */
-router.get('/admins', async (req, res) => {
-  try {
-    const db = getFirestore();
-    
-    const adminsSnapshot = await db.collection('adminUsers').get();
-    
-    const admins = [];
-    adminsSnapshot.forEach(doc => {
-      admins.push({
-        id: doc.id,
-        ...doc.data()
-      });
-    });
-
-    res.json({
-      success: true,
-      data: admins,
-      timestamp: new Date().toISOString()
-    });
-
-  } catch (error) {
-    console.error('❌ Error getting admins:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'ADMINS_ERROR',
-        message: 'Failed to get admin users',
-        details: error.message
-      },
-      timestamp: new Date().toISOString()
-    });
-  }
-});
-
-/**
  * @route   GET /api/admin/test-document-system/:driverId
  * @desc    Test complete document system for a driver
  * @access  Private (Admin only)
@@ -6882,112 +7040,38 @@ router.get('/test-document-system/:driverId', async (req, res) => {
  * @desc    Admin intervention in booking (cancel, reassign, etc.)
  * @access  Private (Admin only)
  */
-router.post('/bookings/:id/intervene', async (req, res) => {
+router.post('/bookings/:id/intervene', superAdminBookingControl, async (req, res) => {
   try {
     const { id } = req.params;
     const { action, reason } = req.body;
-    const db = getFirestore();
+    const adminId = req.user.uid || req.user.userId;
 
-    // Validate action
-    const validActions = ['cancel', 'reassign', 'escalate', 'refund'];
-    if (!validActions.includes(action)) {
+    if (!action) {
       return res.status(400).json({
         success: false,
         error: {
           code: 'INVALID_ACTION',
-          message: 'Invalid intervention action',
-          details: `Action must be one of: ${validActions.join(', ')}`
+          message: 'Intervention action is required'
         },
         timestamp: new Date().toISOString()
       });
     }
 
-    // Get booking
-    const bookingRef = db.collection('bookings').doc(id);
-    const bookingDoc = await bookingRef.get();
-
-    if (!bookingDoc.exists) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          code: 'BOOKING_NOT_FOUND',
-          message: 'Booking not found'
-        },
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    const bookingData = bookingDoc.data();
-    const updateData = {
-      updatedAt: new Date()
-    };
-
-    // Handle different actions
-    switch (action) {
-      case 'cancel':
-        updateData.status = 'cancelled';
-        updateData.cancelledAt = new Date();
-        updateData.cancellationReason = reason || 'Admin intervention';
-        break;
-      case 'reassign':
-        // This would require additional logic to reassign driver
-        updateData.status = 'pending';
-        updateData.driverId = null;
-        updateData.driverName = null;
-        updateData.reassignmentReason = reason || 'Admin reassignment';
-        break;
-      case 'escalate':
-        updateData.escalatedAt = new Date();
-        updateData.escalationReason = reason || 'Admin escalation';
-        break;
-      case 'refund':
-        updateData.refundedAt = new Date();
-        updateData.refundReason = reason || 'Admin refund';
-        break;
-    }
-
-    await bookingRef.update(updateData);
-
-    // Log the intervention
-    const auditLogRef = db.collection('adminLogs').doc();
-    await auditLogRef.set({
-      action: `booking_${action}`,
-      adminId: req.user.uid,
-      targetBookingId: id,
-      details: {
-        bookingId: id,
-        action,
-        reason: reason || 'No reason provided',
-        previousStatus: bookingData.status,
-        newStatus: updateData.status || bookingData.status,
-        timestamp: new Date()
-      },
-      timestamp: new Date()
+    const data = await adminIntervene({
+      bookingId: id,
+      action,
+      adminId,
+      reason
     });
 
     res.json({
       success: true,
-      message: `Booking ${action} successful`,
-      data: {
-        bookingId: id,
-        action,
-        status: updateData.status || bookingData.status,
-        updatedAt: new Date().toISOString()
-      },
+      message: `Booking ${data.action} successful`,
+      data,
       timestamp: new Date().toISOString()
     });
-
   } catch (error) {
-    console.error('Error intervening in booking:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'BOOKING_INTERVENTION_ERROR',
-        message: 'Failed to intervene in booking',
-        details: error.message
-      },
-      timestamp: new Date().toISOString()
-    });
+    return respondAdminInterventionError(res, error, 'BOOKING_INTERVENTION_ERROR');
   }
 });
 
@@ -6996,7 +7080,7 @@ router.post('/bookings/:id/intervene', async (req, res) => {
  * @desc    Get driver wallet details
  * @access  Private (Admin only)
  */
-router.get('/drivers/:driverId/wallet', async (req, res) => {
+router.get('/drivers/:driverId/wallet', superAdminOnly, async (req, res) => {
   try {
     const { driverId } = req.params;
     const db = getFirestore();
@@ -7105,7 +7189,7 @@ router.get('/drivers/:driverId/wallet', async (req, res) => {
  * @desc    Get driver wallet transactions
  * @access  Private (Admin only)
  */
-router.get('/drivers/:driverId/wallet/transactions', async (req, res) => {
+router.get('/drivers/:driverId/wallet/transactions', superAdminOnly, async (req, res) => {
   try {
     const { driverId } = req.params;
     const { limit = 50, offset = 0, type, startDate, endDate } = req.query;
@@ -7154,7 +7238,7 @@ router.get('/drivers/:driverId/wallet/transactions', async (req, res) => {
  * @desc    Get driver earnings
  * @access  Private (Admin only)
  */
-router.get('/drivers/:driverId/earnings', async (req, res) => {
+router.get('/drivers/:driverId/earnings', superAdminOnly, async (req, res) => {
   try {
     const { driverId } = req.params;
     const { startDate, endDate, period = 'all' } = req.query;
@@ -7272,7 +7356,7 @@ router.get('/drivers/:driverId/earnings', async (req, res) => {
  * ✅ ISOLATED: Driver-specific Firestore queries
  * ✅ AUDITABLE: Complete transaction history with timestamps
  */
-router.get('/wallet/transactions/:driverId', requireAdmin, async (req, res) => {
+router.get('/wallet/transactions/:driverId', async (req, res) => {
   try {
     const { driverId } = req.params;
     const { limit = 50, offset = 0, startDate, endDate, transactionType } = req.query;
@@ -7387,7 +7471,7 @@ router.get('/wallet/transactions/:driverId', requireAdmin, async (req, res) => {
  * ✅ ATOMIC: All revenue data from single collection
  * ✅ AUDITABLE: Revenue tracking with dates and driver info
  */
-router.get('/wallet/revenue', requireAdmin, async (req, res) => {
+router.get('/wallet/revenue', async (req, res) => {
   try {
     const { startDate, endDate, limit = 100, offset = 0 } = req.query;
     
@@ -7402,48 +7486,45 @@ router.get('/wallet/revenue', requireAdmin, async (req, res) => {
       timestamp: new Date().toISOString()
     });
     
-    // Build query for revenue tracking
-    let query = db.collection('companyRevenue');
-    
+    // Live Razorpay top-ups: driverTopUps (completed) — not companyRevenue mirror
+    let query = db.collection('driverTopUps').where('status', '==', 'completed');
+
     if (startDate) {
       query = query.where('createdAt', '>=', new Date(startDate));
     }
     if (endDate) {
       query = query.where('createdAt', '<=', new Date(endDate));
     }
-    
-    // Get total count
+
     const countSnapshot = await query.get();
-    const totalRevenue = countSnapshot.docs.reduce((sum, doc) => sum + (doc.data().amount || 0), 0);
-    
-    // Get paginated results ordered by recency
+    const topUpAmount = (data) => Number(data.realMoneyAmount ?? data.amount ?? 0) || 0;
+    const totalRevenue = countSnapshot.docs.reduce((sum, doc) => sum + topUpAmount(doc.data()), 0);
+
     const snapshot = await query
-      .orderBy('createdAt', 'descending')
+      .orderBy('createdAt', 'desc')
       .limit(parseInt(limit))
       .offset(parseInt(offset))
       .get();
-    
+
     const revenueRecords = snapshot.docs.map(doc => ({
       id: doc.id,
       ...doc.data(),
       createdAt: doc.data().createdAt?.toISOString?.() || doc.data().createdAt
     }));
-    
-    // Group revenue by payment method
+
     const revenueByMethod = {};
     countSnapshot.forEach(doc => {
       const data = doc.data();
-      const method = data.paymentMethod || 'unknown';
-      revenueByMethod[method] = (revenueByMethod[method] || 0) + (data.amount || 0);
+      const method = data.paymentMethod || data.method || 'razorpay';
+      revenueByMethod[method] = (revenueByMethod[method] || 0) + topUpAmount(data);
     });
-    
-    // Group revenue by date
+
     const revenueByDate = {};
     countSnapshot.forEach(doc => {
       const data = doc.data();
-      const date = data.createdAt?.toDate?.() || new Date(data.createdAt);
+      const date = data.processedAt?.toDate?.() || data.createdAt?.toDate?.() || new Date(data.createdAt);
       const dateKey = date.toISOString().split('T')[0];
-      revenueByDate[dateKey] = (revenueByDate[dateKey] || 0) + (data.amount || 0);
+      revenueByDate[dateKey] = (revenueByDate[dateKey] || 0) + topUpAmount(data);
     });
     
     const queryTime = Date.now() - startTime;
@@ -7453,6 +7534,7 @@ router.get('/wallet/revenue', requireAdmin, async (req, res) => {
       success: true,
       message: 'Revenue tracking data retrieved successfully',
       data: {
+        revenueSource: 'driverTopUps',
         totalRevenue: totalRevenue,
         transactionCount: countSnapshot.size,
         averageTransactionValue: countSnapshot.size > 0 ? (totalRevenue / countSnapshot.size).toFixed(2) : 0,
@@ -7489,7 +7571,7 @@ router.get('/wallet/revenue', requireAdmin, async (req, res) => {
  * @access  Private (Admin only)
  * ✅ AUDITABLE: Complete audit trail with admin actions and timestamps
  */
-router.get('/wallet/audit-log', requireAdmin, async (req, res) => {
+router.get('/wallet/audit-log', async (req, res) => {
   try {
     const { startDate, endDate, limit = 100, offset = 0, eventType, adminId } = req.query;
     
@@ -7587,7 +7669,7 @@ router.get('/wallet/audit-log', requireAdmin, async (req, res) => {
  * @access  Private (Admin only)
  * ✅ AUDITABLE: Complete payment verification with signature and driver info
  */
-router.get('/wallet/verify-payment/:transactionId', requireAdmin, async (req, res) => {
+router.get('/wallet/verify-payment/:transactionId', async (req, res) => {
   try {
     const { transactionId } = req.params;
     

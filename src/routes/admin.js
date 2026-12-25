@@ -676,7 +676,9 @@ router.get('/admins', async (req, res) => {
         role: data.role,
         permissions: data.permissions,
         isActive: data.isActive,
-        lastLogin: data.lastLogin,
+        lastLogin: typeof data.lastLogin?.toDate === 'function'
+          ? data.lastLogin.toDate().toISOString()
+          : typeof data.lastLogin === 'string' ? data.lastLogin : null,
         createdAt: data.createdAt?.toDate?.() || data.createdAt,
         updatedAt: data.updatedAt?.toDate?.() || data.updatedAt
       });

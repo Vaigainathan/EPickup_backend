@@ -3,6 +3,20 @@
  */
 
 const REAL_FIRESTORE_GUARD = process.env.JEST_ALLOW_REAL_FIRESTORE === '1';
+const mockGetFirestore = jest.fn();
+const mockAdminListQuery = {
+  where: jest.fn(),
+  orderBy: jest.fn(),
+  limit: jest.fn(),
+  offset: jest.fn(),
+  get: jest.fn()
+};
+const mockFirestoreCollection = jest.fn((name) => {
+  if (name === 'adminUsers') {
+    return mockAdminListQuery;
+  }
+  return { doc: jest.fn(() => ({})) };
+});
 
 function assertNoRealFirestore() {
   const projectId = process.env.FIREBASE_PROJECT_ID;
@@ -41,15 +55,11 @@ jest.mock('firebase-admin', () => {
 });
 
 jest.mock('firebase-admin/firestore', () => ({
-  getFirestore: jest.fn(() => ({
-    collection: jest.fn(() => ({ doc: jest.fn(() => ({})) }))
-  }))
+  getFirestore: mockGetFirestore
 }));
 
 jest.mock('../src/services/firebase', () => ({
-  getFirestore: jest.fn(() => ({
-    collection: jest.fn(() => ({ doc: jest.fn(() => ({})) }))
-  })),
+  getFirestore: jest.fn(() => ({ collection: mockFirestoreCollection })),
   getStorage: jest.fn(() => null),
   getFirebaseApp: jest.fn(() => null)
 }));
@@ -129,6 +139,73 @@ describe('DELETE /admins/:uid route', () => {
     const res = await request(appForRole('super_admin', 'super-1')).delete('/admins/super-2');
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe('LAST_SUPER_ADMIN');
+  });
+});
+
+describe('GET /admins route lastLogin values', () => {
+  const express = require('express');
+  const request = require('supertest');
+  let adminRouter;
+
+  function appForSuperAdmin() {
+    const app = express();
+    app.use((req, _res, next) => {
+      req.user = { uid: 'super-1', userType: 'admin', role: 'super_admin' };
+      next();
+    });
+    app.use(adminRouter);
+    return app;
+  }
+
+  beforeAll(() => {
+    adminRouter = require('../src/routes/admin');
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockGetFirestore.mockImplementation(() => ({
+      collection: mockFirestoreCollection
+    }));
+    mockFirestoreCollection.mockImplementation((name) => {
+      if (name === 'adminUsers') {
+        return mockAdminListQuery;
+      }
+      return { doc: jest.fn(() => ({})) };
+    });
+    mockAdminListQuery.where.mockImplementation(() => mockAdminListQuery);
+    mockAdminListQuery.orderBy.mockImplementation(() => mockAdminListQuery);
+    mockAdminListQuery.limit.mockImplementation(() => mockAdminListQuery);
+    mockAdminListQuery.offset.mockImplementation(() => mockAdminListQuery);
+    mockAdminListQuery.get.mockReset();
+  });
+
+  it('converts Firestore Timestamp to ISO, preserves strings, and returns null when missing', async () => {
+    const loginDate = new Date('2026-01-02T03:04:05.000Z');
+    mockAdminListQuery.get.mockResolvedValue({
+      docs: [
+        {
+          id: 'timestamp-admin',
+          data: () => ({ lastLogin: { toDate: () => loginDate } })
+        },
+        {
+          id: 'string-admin',
+          data: () => ({ lastLogin: '2026-02-03T04:05:06.000Z' })
+        },
+        {
+          id: 'missing-admin',
+          data: () => ({})
+        }
+      ]
+    });
+
+    const res = await request(appForSuperAdmin()).get('/admins');
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.map((admin) => admin.lastLogin)).toEqual([
+      '2026-01-02T03:04:05.000Z',
+      '2026-02-03T04:05:06.000Z',
+      null
+    ]);
   });
 });
 

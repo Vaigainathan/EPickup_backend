@@ -286,10 +286,15 @@ router.post('/verify-recaptcha', async (req, res) => {
       });
     }
     
-    const response = await axios.post('https://www.google.com/recaptcha/api/siteverify', {
+    const formData = new URLSearchParams({
       secret: secretKey,
       response: token,
       remoteip: req.ip || req.connection.remoteAddress
+    });
+    const response = await axios.post('https://www.google.com/recaptcha/api/siteverify', formData, {
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded'
+      }
     });
 
     const { success, score, action, challenge_ts, hostname, 'error-codes': errorCodes } = response.data;

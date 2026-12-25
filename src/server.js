@@ -838,6 +838,9 @@ try {
 async function initializeServices() {
   try {
     console.log('🔧 Initializing services...');
+
+    const { initializeMarketplaceSettings } = require('./services/marketplaceSettingsBootstrap');
+    await initializeMarketplaceSettings();
     
     // Initialize monitoring service
     await monitoringService.initialize();
